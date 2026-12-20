@@ -6,6 +6,7 @@
 
 import json
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 
@@ -65,7 +66,6 @@ def search(query: str, limit: int = 8) -> list[dict]:
 def download(url: str, dest) -> None:
     """Скачивает файл; при сбое сети повторяет с нарастающей паузой."""
     url = _absolute(url)
-    last: Exception | None = None
     for attempt in range(3):
         try:
             with urllib.request.urlopen(urllib.request.Request(url, headers=HEADERS), timeout=60) as r:
@@ -75,6 +75,6 @@ def download(url: str, dest) -> None:
             dest.write_bytes(data)
             return
         except Exception as e:
-            last = e
+            if attempt == 2 or (isinstance(e, urllib.error.HTTPError) and 400 <= e.code < 500):
+                raise
             time.sleep(0.5 * 2**attempt)
-    raise last  # type: ignore[misc]

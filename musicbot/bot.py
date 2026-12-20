@@ -13,6 +13,7 @@ from dataclasses import asdict
 
 from aiogram import BaseMiddleware, Bot, Dispatcher, F, Router
 from aiogram.enums import ParseMode
+from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import Command, CommandObject, CommandStart
 from aiogram.types import (
     BotCommand,
@@ -27,7 +28,20 @@ from aiogram.types import (
     WebAppInfo,
 )
 
-from . import db, download, favcache, favorites, paths, playlist_bot, recognize, restore, search, texts, tunnel
+from . import (
+    audiocache,
+    db,
+    download,
+    favcache,
+    favorites,
+    paths,
+    playlist_bot,
+    recognize,
+    restore,
+    search,
+    texts,
+    tunnel,
+)
 from .access import ALLOWED, allowed
 from .web import app as webapp
 
@@ -59,53 +73,56 @@ class LangMiddleware(BaseMiddleware):
         return await handler(event, data)
 
 
-# предзагрузка: url -> (время старта, задача скачивания аудио)
-prefetch: dict[str, tuple[float, asyncio.Task]] = {}
+# Готовые треки остаются в общем кэше. Отдельные копии на десять минут не нужны.
+_prefetching: dict[str, asyncio.Task] = {}
+_warming: dict[str, asyncio.Task] = {}
 PREFETCH_TOP = 2
-PREFETCH_TTL = 600  # секунд, дальше файл считаем ненужным
+WARM_LIMIT = 4
 
 
-def _drop_prefetch(url: str) -> None:
-    item = prefetch.pop(url, None)
-    if item:
-        task = item[1]
-        if task.done() and not task.cancelled() and task.exception() is None:
-            task.result().cleanup()
-        else:
-            task.add_done_callback(
-                lambda t: t.result().cleanup() if not t.cancelled() and t.exception() is None else None
-            )
-
-
-async def warm_lazy(r: download.SearchResult) -> None:
-    """Песня из каталога: заранее находим скачиваемую версию и достаём ссылку на звук.
-    К моменту нажатия остаётся только сама загрузка."""
+async def _prefetch(r: download.SearchResult, full: bool) -> None:
     try:
-        cands = await search.resolve(r)
-        if cands:
-            await download.warm(cands[0].url)
+        if await asyncio.to_thread(audiocache.path_for, r.url):
+            return
+        if full:
+            d = await search.fetch_audio(r.url, r)
+            d.cleanup()
+        elif r.url.startswith("lazy://"):
+            cands = await search.resolve(r)
+            if cands:
+                await download.warm(cands[0].url)
+        else:
+            await download.warm(r.url)
+    except Exception as exc:
+        logging.info("предзагрузка не удалась: %s", str(exc)[:120])
+
+
+async def _schedule_prefetch(results: list[download.SearchResult]) -> None:
+    try:
+        cached = await db.cached_audio_urls([r.url for r in results])
     except Exception:
-        pass
+        logging.exception("не удалось проверить кэш перед предзагрузкой")
+        return
+    blocked = download.youtube_block_left()
+    for r in results:
+        if r.url in cached or r.url in _prefetching or r.url in _warming:
+            continue
+        lazy = r.url.startswith("lazy://")
+        yt = "youtube.com" in r.url or "youtu.be" in r.url
+        if blocked and (lazy or yt):
+            continue
+        full = len(_prefetching) < PREFETCH_TOP
+        if not full and (not (lazy or yt) or len(_warming) >= WARM_LIMIT):
+            continue
+        pool = _prefetching if full else _warming
+        task = asyncio.create_task(_prefetch(r, full))
+        pool[r.url] = task
+        task.add_done_callback(lambda _, p=pool, url=r.url: p.pop(url, None))
 
 
 def start_prefetch(results: list[download.SearchResult]) -> None:
-    now = time.time()
-    for url in [u for u, (ts, _) in prefetch.items() if now - ts > PREFETCH_TTL]:
-        _drop_prefetch(url)
-    lazy = [x for x in results if x.url.startswith("lazy://")]  # песни из каталога: источник ещё не выбран
-    playable = [r for r in results if not r.url.startswith("lazy://")]
-    # первую песню выдачи качаем целиком заранее, даже если она из каталога: чаще всего нажимают именно её
-    full = playable[:PREFETCH_TOP] if playable and (not lazy or results[0] is playable[0]) else lazy[:1] + playable[:1]
-    if download.youtube_block_left():
-        # YouTube закрыл IP: полная предзагрузка ушла бы в запасные сайты (по две песни на каждый поиск) вхолостую
-        full = [r for r in full if not r.url.startswith("lazy://") and "youtu" not in r.url]
-    for r in full:
-        if r.url not in prefetch:
-            prefetch[r.url] = (now, asyncio.create_task(search.fetch_audio(r.url, r)))
-    for r in [x for x in lazy if x not in full][:3]:  # остальным из каталога находим источник и ссылку на звук
-        asyncio.create_task(warm_lazy(r))
-    for r in playable[PREFETCH_TOP : PREFETCH_TOP + 4]:  # остальным заранее достаём ссылку на звук (экономит 2–3 с)
-        asyncio.create_task(download.warm(r.url))
+    if results and audiocache.MAX_BYTES > 0:
+        favcache.spawn(_schedule_prefetch(results[:8]))
 
 
 def fmt_dur(sec: int) -> str:
@@ -696,6 +713,9 @@ async def run_search(m: Message, text: str):
     if not is_artist and results[0].verified:
         # песня найдена: сначала показываем все её версии (оригинал, ремиксы, live, slowed, sped up, каверы…)
         first = results[0]
+        # Точный трек уже известен. Скачивание идёт, пока собираются ремиксы и другие версии.
+        if first.exact and not first.url.startswith("lazy://"):
+            start_prefetch([first])
         await wait.edit_text(texts.say("searching_versions"))
         try:
             vers = await search.versions(first.artist, first.title)
@@ -707,12 +727,12 @@ async def run_search(m: Message, text: str):
             header = texts.say("versions_found", title=html.escape(first.title), artist=html.escape(first.artist))
             parse_mode = ParseMode.HTML
             all_key = await remember_all(first.artist, first.title, deep_key, None)
+    start_prefetch(results)
     await wait.edit_text(
         header,
         parse_mode=parse_mode,
         reply_markup=await results_keyboard(results, deep_key, more=is_artist, all_key=all_key),
     )
-    start_prefetch(results)
 
 
 async def results_keyboard(
@@ -812,73 +832,98 @@ async def on_download(cb: CallbackQuery, bot: Bot):
         return
     url, meta = entry
     kind = "audio" if k == "a" else "video"
+    if kind == "audio":
+        url = download.audio_url(url)
     await cb.answer(texts.say("downloading_short"))
-    status = await cb.message.answer(texts.say("downloading"))
-
+    start = time.monotonic()
+    status = None
     cache_key = f"{kind}:{url}"
-    cached = await db.get_cached(cache_key)
-    if cached and meta and meta.duration and cached[3] and abs(cached[3] - meta.duration) > 15:
-        cached = None  # в кэше другая версия (не та длительность) — качаем заново
+    uid, chat = cb.from_user.id, cb.message.chat.id
+    cover = meta.thumb_url if meta else ""
     try:
-        cover = meta.thumb_url if meta else ""
-        if cached:
-            file_id, title, artist, duration = cached
-            play_id = await db.log_play(cb.from_user.id, title, artist, duration, "cache", url, kind, cover, via="bot")
-            if kind == "audio":
-                await bot.send_audio(
-                    cb.message.chat.id,
-                    file_id,
-                    title=title,
-                    performer=artist,
-                    duration=duration,
-                    reply_markup=fav_keyboard(play_id, await db.fav_has(cb.from_user.id, artist, title)),
-                )
-            else:
-                await bot.send_video(cb.message.chat.id, file_id, duration=duration)
-        else:
-            if kind == "audio" and url in prefetch:
+        cached = await db.get_cached(cache_key)
+        if cached and meta and meta.duration and cached[3] and abs(cached[3] - meta.duration) > 15:
+            cached = None
+        if kind == "audio":
+            d = None
+            if not cached:
+                # Короткая загрузка с диска не требует двух лишних запросов к Telegram.
+                task = asyncio.create_task(search.fetch_audio(url, meta))
                 try:
-                    d = await prefetch.pop(url)[1]  # уже скачано или досасывается
-                except Exception as e:  # заранее не вышло — пробуем ещё раз, сейчас
-                    logging.info("предзагрузка не удалась (%s), качаем заново: %s", url[:80], str(e)[:120])
-                    d = await search.fetch_audio(url, meta)
-            elif kind == "audio":
-                d = await search.fetch_audio(url, meta)  # при сбое сам пробует другие версии и запасные источники
-            else:
-                d = await download.download(url, kind, meta)
-            try:
-                thumb = FSInputFile(d.thumb) if d.thumb else None
-                play_id = await db.log_play(
-                    cb.from_user.id, d.title, d.artist, d.duration, d.source, url, kind, cover, via="bot"
-                )
-                if kind == "audio":
-                    sent = await bot.send_audio(
-                        cb.message.chat.id,
-                        FSInputFile(d.path),
-                        title=d.title,
-                        performer=d.artist,
-                        duration=d.duration,
-                        thumbnail=thumb,
-                        reply_markup=fav_keyboard(play_id, await db.fav_has(cb.from_user.id, d.artist, d.title)),
-                    )
-                    file_id = sent.audio.file_id
-                else:
-                    sent = await bot.send_video(
-                        cb.message.chat.id,
-                        FSInputFile(d.path),
-                        caption=d.title[:200],
-                        duration=d.duration,
-                        thumbnail=thumb,
-                        supports_streaming=True,
-                    )
-                    file_id = sent.video.file_id
-                await db.set_cached(cache_key, file_id, d.title, d.artist, d.duration)
-            finally:
-                d.cleanup()
-        await status.delete()
+                    done, _ = await asyncio.wait([task], timeout=0.7)
+                    if not done:
+                        try:
+                            status = await cb.message.answer(texts.say("downloading"))
+                        except Exception:
+                            logging.info("не удалось отправить индикатор загрузки")
+                    d = await task
+                except asyncio.CancelledError:
+                    task.add_done_callback(_cleanup_cancelled)
+                    raise
+            await favorites.deliver_favorite(
+                bot,
+                chat,
+                uid,
+                {
+                    "lazy": url,
+                    "cover": cover,
+                    "cached": cached,
+                    "d": d,
+                    "meta": meta,
+                },
+            )
+        else:
+            if not cached:
+                status = await cb.message.answer(texts.say("downloading"))
+            await _deliver_video(bot, chat, uid, url, meta, cached)
+        logging.info("отправка %s: %.2f с, file_id в кэше: %s", kind, time.monotonic() - start, bool(cached))
     except Exception as e:
         logging.exception("download failed")
-        await status.edit_text(texts.say("too_big" if "50 MB" in str(e) else "dl_fail"))
+        message = texts.say("too_big" if "50 MB" in str(e) else "dl_fail")
+        if status:
+            await status.edit_text(message)
+        else:
+            await cb.message.answer(message)
+        return
+    if status:
+        try:
+            await status.delete()
+        except Exception:
+            logging.info("не удалось удалить индикатор загрузки")
+
+
+def _cleanup_cancelled(task):
+    if not task.cancelled() and task.exception() is None:
+        task.result().cleanup()
+
+
+async def _deliver_video(bot, chat, uid, url, meta, cached):
+    cover = meta.thumb_url if meta else ""
+    if cached:
+        file_id, title, artist, duration = cached
+        try:
+            await bot.send_video(chat, file_id, duration=duration)
+        except TelegramBadRequest as exc:
+            if not favorites.invalid_file(exc):
+                raise
+            await db.invalidate_file(file_id)
+        else:
+            await db.log_play(uid, title, artist, duration, "cache", url, "video", cover, via="bot")
+            return
+    d = await download.download(url, "video", meta)
+    try:
+        sent = await bot.send_video(
+            chat,
+            FSInputFile(d.path),
+            caption=d.title[:200],
+            duration=d.duration,
+            thumbnail=FSInputFile(d.thumb) if d.thumb else None,
+            supports_streaming=True,
+        )
+        await db.log_play(uid, d.title, d.artist, d.duration, d.source, url, "video", cover, via="bot")
+        await db.set_cached(f"video:{url}", sent.video.file_id, d.title, d.artist, d.duration)
+    finally:
+        d.cleanup()
 
 
 async def set_menu_button(bot: Bot, chat_id: int | None = None) -> None:

@@ -138,19 +138,22 @@ async def _search_impl(query: str, limit: int, deep: bool, fast_only: bool = Fal
         "ym": T(safe_call(yandex, q, n_cat)),
         "art": T(safe_call(deezer_artist, q, 25 if deep else 12)),
     }
-    slow = {
-        "ytmv": T(safe_call(search_ytm, q, "videos", "ytmv")),
-        "yt": T(safe_call(search_youtube, q, 10 if deep else 5)),
-        "sc": T(safe_call(search_soundcloud, q, 15 if deep else 8)),
-        "au": T(safe_call(search_audius, q)),
-        "hm": T(safe_call(search_hitmo, q)),
-    }
-    if len(words) >= 4:  # похоже на строчку из песни — ищем ещё и «текстовые» ролики
-        slow["lyr"] = T(safe_call(search_ytm, q + " lyrics", "videos", "ytmv"))
-    if deep:
-        slow["gen"] = T(safe_call(genius, q))
-        slow["oa"] = T(safe_call(search_ytm, q + " official audio", "videos", "ytmv"))
-        slow["lyr2"] = T(safe_call(search_ytm, q + " lyrics", "songs", "ytm"))
+    # asyncio-отмена не останавливает сетевые запросы, уже переданные в пул потоков.
+    slow = {}
+    if not fast_only:
+        slow = {
+            "ytmv": T(safe_call(search_ytm, q, "videos", "ytmv")),
+            "yt": T(safe_call(search_youtube, q, 10 if deep else 5)),
+            "sc": T(safe_call(search_soundcloud, q, 15 if deep else 8)),
+            "au": T(safe_call(search_audius, q)),
+            "hm": T(safe_call(search_hitmo, q)),
+        }
+        if len(words) >= 4:  # похоже на строчку из песни — ищем ещё и «текстовые» ролики
+            slow["lyr"] = T(safe_call(search_ytm, q + " lyrics", "videos", "ytmv"))
+        if deep:
+            slow["gen"] = T(safe_call(genius, q))
+            slow["oa"] = T(safe_call(search_ytm, q + " official audio", "videos", "ytmv"))
+            slow["lyr2"] = T(safe_call(search_ytm, q + " lyrics", "songs", "ytm"))
     lyric = T(safe_call(lyric_candidates, q)) if len(words) >= LYRIC_MIN_WORDS and not fast_only else None
     # Deezer и проверка «это имя исполнителя?» отвечают первыми — по ним решаем, что делать дальше
     await asyncio.wait([fast["dz"], fast["art"]], timeout=FAST_DEADLINE)
@@ -182,8 +185,12 @@ async def _search_impl(query: str, limit: int, deep: bool, fast_only: bool = Fal
 
     # шаг 2 стартует сразу, не дожидаясь остальных источников: по точным названиям из каталога
     # ищем скачиваемые версии (то, что не нашлось по сырому запросу)
-    second_songs = [T(safe_call(search_ytm, f"{c.artist} {c.title}", "songs", "ytm")) for c in canons_dz[:3]]
-    second_top = [T(safe_call(search_ytm_top, f"{c.artist} {c.title}")) for c in canons_dz[:2]]
+    def followups(limit):
+        queries = dict.fromkeys(f"{c.artist} {c.title}".strip() for c in canons_dz[:limit])
+        return [query for query in queries if query.casefold() != q.casefold()]
+
+    second_songs = [T(safe_call(search_ytm, query, "songs", "ytm")) for query in followups(3)]
+    second_top = [T(safe_call(search_ytm_top, query)) for query in followups(2)]
     group = [t for k, t in fast.items() if k not in ("dz", "art")] + second_songs + second_top
 
     def collect() -> tuple[list[SearchResult], list[Canon]]:
@@ -216,11 +223,7 @@ async def _search_impl(query: str, limit: int, deep: bool, fast_only: bool = Fal
     if early:
         late.append("точный трек найден раньше")
 
-    if fast_only:  # подбор версии при нажатии на трек: медленные источники не ждём совсем
-        for t in slow.values():
-            t.cancel()
-        slow = {}
-    elif not deep and slow and EARLY_EXIT and _good_enough(merge(pool, canons, q, limit)):
+    if not deep and slow and EARLY_EXIT and _good_enough(merge(pool, canons, q, limit)):
         # быстрые источники уже нашли точный трек и есть из чего выбрать: медленные (yt-dlp, SoundCloud)
         # добавили бы только хвост выдачи, а ждать их — до SOFT_DEADLINE секунд
         for t in slow.values():

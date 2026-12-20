@@ -25,11 +25,25 @@ def fetch_thumb(url: str, dest: Path) -> Path | None:
     return dest
 
 
-def to_mp3(src: Path) -> Path:
-    dst = src.with_suffix(".mp3")
+def to_mp3(src: Path, bitrate: int = 192) -> Path:
+    dst = src.with_suffix(".converted.mp3")
     subprocess.run(
-        ["ffmpeg", "-y", "-loglevel", "error", "-i", str(src), "-vn", "-b:a", "192k", str(dst)],
+        [
+            "ffmpeg",
+            "-y",
+            "-loglevel",
+            "error",
+            "-i",
+            str(src),
+            "-vn",
+            "-map_metadata",
+            "-1",
+            "-b:a",
+            f"{bitrate}k",
+            str(dst),
+        ],
         check=True,
+        timeout=180,
     )
     src.unlink(missing_ok=True)
     return dst
@@ -39,15 +53,17 @@ MAX_LEADING_SILENCE = 12  # секунд тишины в начале, посл�
 
 
 def leading_silence(path: Path) -> float:
-    """Сколько секунд тишины в начале файла (проверяем первые 40 с). 0 — звук есть сразу."""
+    """Сколько секунд тишины в начале файла (проверяем первые 16 с). 0 — звук есть сразу."""
     r = subprocess.run(
         [
             "ffmpeg",
             "-hide_banner",
             "-t",
-            "40",
+            "16",
             "-i",
             str(path),
+            "-map",
+            "0:a:0",
             "-af",
             "silencedetect=noise=-50dB:d=2",
             "-f",
@@ -56,7 +72,11 @@ def leading_silence(path: Path) -> float:
         ],
         capture_output=True,
         text=True,
+        errors="replace",
+        timeout=30,
     )
+    if r.returncode:
+        raise RuntimeError("ffmpeg: файл не содержит читаемого аудио")
     start = end = None
     for line in r.stderr.splitlines():
         if "silence_start" in line and start is None:
@@ -65,7 +85,7 @@ def leading_silence(path: Path) -> float:
             end = float(line.split("silence_end:")[1].split("|")[0])
     if start is None or start > 1:
         return 0.0
-    return end if end is not None else 40.0  # тихо все проверенные 40 с
+    return end if end is not None else 16.0  # тихо все проверенные 16 с
 
 
 def probe_duration(path: Path) -> float:

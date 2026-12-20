@@ -449,6 +449,26 @@ async def get_cached(key: str):
         return await cur.fetchone()
 
 
+async def cached_audio_urls(urls: list[str]) -> set[str]:
+    """Проверяем всю выдачу перед предзагрузкой за один запрос."""
+    if not urls:
+        return set()
+    params = [f"audio:{url}" for url in urls]
+    marks = ",".join("?" for _ in params)
+    async with aiosqlite.connect(DB_PATH) as db:
+        cur = await db.execute(f"SELECT key FROM cache WHERE key IN ({marks})", params)
+        return {key.removeprefix("audio:") for (key,) in await cur.fetchall()}
+
+
+async def invalidate_file(file_id: str, play_id: int | None = None) -> None:
+    """Telegram отклонил старый file_id. Отменяем запись этой неудачной отправки."""
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("DELETE FROM cache WHERE file_id=?", (file_id,))
+        if play_id is not None:
+            await db.execute("DELETE FROM plays WHERE id=? AND source='cache'", (play_id,))
+        await db.commit()
+
+
 async def set_cached(key: str, file_id: str, title: str, artist: str, duration: int) -> None:
     async with aiosqlite.connect(DB_PATH) as db:
         await db.execute(

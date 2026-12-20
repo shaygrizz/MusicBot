@@ -4,6 +4,7 @@ import asyncio
 import logging
 import urllib.parse
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 
 import yt_dlp
 
@@ -15,6 +16,8 @@ from ..download import (
 )
 from ..providers import audius, hitmo
 
+# Зависший поиск не занимает потоки для чтения кэша и загрузки выбранного трека.
+_search_pool = ThreadPoolExecutor(20, thread_name_prefix="search")
 SOURCE_TIMEOUT = 8  # секунд на каждый источник, медленные отбрасываем
 
 MIN_FULL_TRACK = 45  # короче — почти наверняка 30-секундный отрывок
@@ -148,7 +151,8 @@ def finished(t: "asyncio.Task"):
 
 async def safe_call(fn, *args):
     try:
-        return await asyncio.wait_for(asyncio.to_thread(fn, *args), SOURCE_TIMEOUT)
+        job = asyncio.get_running_loop().run_in_executor(_search_pool, fn, *args)
+        return await asyncio.wait_for(job, SOURCE_TIMEOUT)
     except Exception as e:
         logging.info("источник %s не ответил: %s", getattr(fn, "__name__", fn), str(e)[:80])
         return []

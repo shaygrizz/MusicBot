@@ -2,6 +2,7 @@
 
 import asyncio
 import re
+from functools import partial
 
 import yt_dlp
 
@@ -20,6 +21,7 @@ def get_ytm():
 
         # поиск открывает к YouTube Music больше 10 соединений сразу; со стандартным пулом лишние выбрасываются
         session = requests.Session()
+        session.request = partial(session.request, timeout=(4, 8))
         adapter = HTTPAdapter(pool_connections=4, pool_maxsize=32)
         session.mount("https://", adapter)
         _ytm = YTMusic(requests_session=session)
@@ -57,7 +59,17 @@ def _search_ytm_sync(query: str, limit: int) -> list[SearchResult]:
 
 
 def search_ytdlp_sync(query: str, limit: int) -> list[SearchResult]:
-    opts = youtube_opts({"quiet": True, "no_warnings": True, "extract_flat": True, "skip_download": True})
+    opts = youtube_opts(
+        {
+            "quiet": True,
+            "no_warnings": True,
+            "extract_flat": True,
+            "skip_download": True,
+            "socket_timeout": 8,
+            "retries": 1,
+            "extractor_retries": 1,
+        }
+    )
     with yt_dlp.YoutubeDL(opts) as ydl:
         info = ydl.extract_info(f"ytsearch{limit}:{query}", download=False)
     results = []

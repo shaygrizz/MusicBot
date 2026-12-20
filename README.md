@@ -52,7 +52,18 @@ Song recognition additionally needs `shazamio` (see `requirements-docker.txt`).
 | `PLAYLIST_BATCH` | Songs sent per tap from a playlist (default `10`) |
 | `PLAYLIST_MAX` | Most songs read from one playlist link (default `200`) |
 | `PLAYLIST_JOBS` | Playlists sent at the same time across all users (default `2`) |
+| `AUDIO_CACHE_MB` | Shared disk cache in MiB (default `1000`). Set to `0` to disable caching and automatic full-track prefetch in chat. |
 | `FAV_CACHE_MB` | Disk space for the favorites audio cache (default `1500`) |
+
+## Download behavior
+
+The bot reuses Telegram file IDs and local audio before contacting a source. Keep `DATA_DIR` on persistent storage so these caches and the seven-day button records survive deployments. Leave room for SQLite and temporary downloads.
+
+Simultaneous requests for the same track share a download in each bot process. When a title search needs a backup, the next source can start after 350 ms. Two sources at most compete for one track. An unavailable cover can add up to 250 ms after audio processing.
+
+Standard MP3 and M4A files that fit the bot's size limit keep their quality. Large audio files can be converted to MP3 at a lower bitrate, down to 64 kbps. If even that exceeds the budget, the bot reports a size error.
+
+Check the logs for `скачано способом` (source and elapsed time), `аудио: диск` (disk cache) and `отправка` (total time after callback acknowledgement). Source availability depends on the host and the track. A successful search does not guarantee a downloadable recording.
 
 ## Project layout
 

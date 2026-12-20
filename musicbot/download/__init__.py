@@ -4,7 +4,7 @@ from .chain import download, init
 from .fallbacks import hitmo_download
 from .media import fetch_thumb, probe_duration
 from .models import MAX_SIZE, Downloaded, SearchResult
-from .urls import extract_url, resolve_short
+from .urls import audio_url, extract_url, resolve_short
 from .youtube import TOO_BIG, forget, stream_source, warm, youtube_block_left
 from .ytmusic import get_ytm, search, search_ytdlp_sync, small_thumb
 
@@ -13,6 +13,7 @@ __all__ = [
     "MAX_SIZE",
     "SearchResult",
     "TOO_BIG",
+    "audio_url",
     "download",
     "extract_url",
     "fetch_thumb",

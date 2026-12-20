@@ -17,6 +17,7 @@ from pathlib import Path
 from urllib.parse import parse_qsl
 
 from aiogram import Bot
+from aiogram.exceptions import TelegramBadRequest
 from aiogram.types import FSInputFile
 from aiohttp import ClientSession, ClientTimeout, web
 
@@ -1034,6 +1035,25 @@ def make_app(bot: Bot | None, bot_token: str, bot_username: str, allowed: set[in
         if not entry or entry[0] != user["id"]:
             raise web.HTTPNotFound(text="version expired")
         r, mode = entry[2], body.get("mode")
+        if mode == "chat":
+            if bot is None:
+                raise web.HTTPServiceUnavailable(text="no bot")
+            cached = await db.get_cached(f"audio:{r.url}")
+            if cached and (not r.duration or not cached[3] or abs(cached[3] - r.duration) <= 15):
+                file_id, title, artist, duration = cached
+                try:
+                    await favlib.send_audio(bot, user["id"], file_id, title=title, performer=artist, duration=duration)
+                except TelegramBadRequest as exc:
+                    if not favlib.invalid_file(exc):
+                        raise
+                    await db.invalidate_file(file_id)
+                else:
+                    ready = _ready_file(user["id"], str(body["vid"]))
+                    if not ready or ready[0] not in played:
+                        if ready:
+                            played.add(ready[0])
+                        await db.log_play(user["id"], title, artist, duration, "cache", r.url, "audio", via="app")
+                    return web.json_response({"ok": True})
         try:
             tok, d = await _get_file(user["id"], str(body["vid"]), r)
         except Exception as e:
@@ -1043,11 +1063,15 @@ def make_app(bot: Bot | None, bot_token: str, bot_username: str, allowed: set[in
             played.add(tok)
             await db.log_play(user["id"], d.title, d.artist, d.duration, d.source, r.url, "audio", via="app")
         if mode == "chat":
-            if bot is None:
-                raise web.HTTPServiceUnavailable(text="no bot")
             thumb = FSInputFile(d.thumb) if d.thumb else None
-            sent = await bot.send_audio(
-                user["id"], FSInputFile(d.path), title=d.title, performer=d.artist, duration=d.duration, thumbnail=thumb
+            sent = await favlib.send_audio(
+                bot,
+                user["id"],
+                FSInputFile(d.path),
+                title=d.title,
+                performer=d.artist,
+                duration=d.duration,
+                thumbnail=thumb,
             )
             await db.set_cached(f"audio:{r.url}", sent.audio.file_id, d.title, d.artist, d.duration)
             return web.json_response({"ok": True})

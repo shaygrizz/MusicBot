@@ -3,8 +3,9 @@
 import asyncio
 import logging
 import shutil
+import time
 import uuid
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from pathlib import Path
 
 import yt_dlp
@@ -78,6 +79,64 @@ def _strategies(url: str, kind: str, meta: SearchResult | None, fallbacks: bool 
 _thumb_pool = ThreadPoolExecutor(4, thread_name_prefix="thumb")
 
 
+# Общий предел для всего процесса. На одну песню одновременно работают максимум два источника.
+_fallback_pool = ThreadPoolExecutor(6, thread_name_prefix="fallback")
+FALLBACK_DELAY = 0.35
+
+
+def _attempt(run, kind, meta, thumb_bytes, by_title=False):
+    workdir = DOWNLOAD_DIR / uuid.uuid4().hex
+    workdir.mkdir(parents=True)
+    try:
+        path, info = run(workdir)
+        if by_title and meta and meta.duration:
+            real = probe_duration(path)
+            if real and abs(real - meta.duration) > TITLE_DURATION_GUARD:
+                raise RuntimeError(f"длина {real:.0f} с вместо {meta.duration} с")
+        return _finish(path, info, kind, meta, workdir, thumb_bytes)
+    except BaseException:
+        shutil.rmtree(workdir, ignore_errors=True)
+        raise
+
+
+def _discard_late(future):
+    if not future.cancelled() and future.exception() is None:
+        future.result().cleanup()
+
+
+def _by_title(strategies, kind, meta, thumb_bytes):
+    """Если первый сервис отвечает долго, даём шанс второму. Учитываем только проверенные файлы."""
+    pending = {}
+    errors = []
+    queue = list(strategies)
+    started = time.monotonic()
+    try:
+        while queue or pending:
+            if queue and len(pending) < 2:
+                name, run, _ = queue.pop(0)
+                job = _fallback_pool.submit(_attempt, run, kind, meta, thumb_bytes, True)
+                pending[job] = name
+            delay = FALLBACK_DELAY if queue and len(pending) < 2 else None
+            done, _ = wait(pending, timeout=delay, return_when=FIRST_COMPLETED)
+            for job in list(pending):
+                if job not in done:
+                    continue
+                name = pending.pop(job)
+                try:
+                    result = job.result()
+                except Exception as exc:
+                    errors.append(f"{name}: {str(exc)[:120]}")
+                    logging.info("резерв %s: %s", name, str(exc)[:120])
+                    continue
+                logging.info("скачано способом %s за %.2f с", name, time.monotonic() - started)
+                return result
+    finally:
+        for job in pending:
+            if not job.cancel():
+                job.add_done_callback(_discard_late)
+    raise RuntimeError("Все способы скачивания не сработали: " + " | ".join(errors))
+
+
 def _download_sync(
     url: str, kind: str, meta: SearchResult | None = None, fallbacks: bool = True, ignore_block: bool = False
 ) -> Downloaded:
@@ -87,23 +146,18 @@ def _download_sync(
     blocked_before = not ignore_block and youtube_block_left() > 0  # блокировка уже была до этой загрузки
     # обложка качается одновременно со звуком, а не после него (экономит до секунды)
     thumb_bytes = _thumb_pool.submit(fetch_thumb_bytes, meta.thumb_url) if meta and meta.thumb_url else None
-    for name, run, uses_yt in _strategies(url, kind, meta, fallbacks, ignore_block):
+    strategies = _strategies(url, kind, meta, fallbacks, ignore_block)
+    if url == "title://":
+        return _by_title(strategies, kind, meta, thumb_bytes)
+    for name, run, uses_yt in strategies:
         if uses_yt and skip_youtube:
             continue
-        workdir = DOWNLOAD_DIR / uuid.uuid4().hex[:10]
-        workdir.mkdir(parents=True)
+        started = time.monotonic()
         try:
-            path, info = run(workdir)
-            if url == "title://" and meta and meta.duration:
-                # запасные источники ищут по названию: отрывок или другая запись — это «не получилось», пробуем следующий
-                real = probe_duration(path)
-                if real and abs(real - meta.duration) > TITLE_DURATION_GUARD:
-                    raise RuntimeError(f"{name}: длина {real:.0f} с вместо {meta.duration} с")
-            result = _finish(path, info, kind, meta, workdir, thumb_bytes)
-            logging.info("скачано способом %s: %s", name, url)
+            result = _attempt(run, kind, meta, thumb_bytes)
+            logging.info("скачано способом %s за %.2f с", name, time.monotonic() - started)
             return result
         except Exception as e:
-            shutil.rmtree(workdir, ignore_errors=True)
             if TOO_BIG in str(e):
                 raise  # другим способом файл меньше не станет
             logging.warning("способ %s не сработал: %s", name, str(e)[:200])
@@ -128,12 +182,18 @@ def _download_sync(
 def _finish(
     path: Path, info: dict, kind: str, meta: SearchResult | None, workdir: Path, thumb_bytes: Future | None = None
 ) -> Downloaded:
-    if kind == "audio":
+    if kind == "audio" and not info.get("_silence_checked"):
         gap = leading_silence(path)
         if gap > MAX_LEADING_SILENCE:  # пустой или «немой» файл — пробуем другой источник
             raise RuntimeError(f"в файле {gap:.0f} с тишины в начале")
-    if kind == "audio" and path.suffix.lower() not in {".m4a", ".mp3"}:
-        path = to_mp3(path)  # запасной путь: Telegram принимает только m4a/mp3
+    if kind == "audio" and (path.suffix.lower() not in {".m4a", ".mp3"} or path.stat().st_size > MAX_SIZE):
+        # Подбираем битрейт по длине. Обычные mp3/m4a остаются без перекодирования.
+        seconds = probe_duration(path) or info.get("duration") or (meta.duration if meta else 0)
+        budget = MAX_SIZE * 8 * 0.97 / (1000 * seconds) if seconds else 192
+        bitrate = next((rate for rate in (192, 160, 128, 112, 96, 80, 64) if rate <= budget), None)
+        if not bitrate:
+            raise RuntimeError(TOO_BIG)
+        path = to_mp3(path, bitrate)
     if path.stat().st_size > MAX_SIZE:
         shutil.rmtree(workdir, ignore_errors=True)
         raise RuntimeError("File exceeds 50 MB: Telegram does not let bots send it")
@@ -141,7 +201,7 @@ def _finish(
     thumb = None
     if thumb_bytes is not None:
         try:
-            data = thumb_bytes.result(timeout=8)
+            data = thumb_bytes.result(timeout=0.25)
         except Exception:
             data = None
         if data:

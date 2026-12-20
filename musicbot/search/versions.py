@@ -84,6 +84,7 @@ async def versions(
     queries = VERSION_QUERIES + (EXTRA_QUERIES if full else [])
     base = f"{artist} {title}".strip()
     T = asyncio.create_task
+    catalog = T(safe_call(deezer, base, 6))
     jobs = [T(safe_call(search_ytm_top, base)), T(safe_call(search_ytm, base, "songs", "ytm"))]
     for suffix in queries:  # версии чаще всего лежат как ролики, поэтому ищем среди «videos»
         jobs.append(T(safe_call(search_ytm, f"{base} {suffix}".strip(), "videos", "ytmv")))
@@ -93,7 +94,7 @@ async def versions(
         T(safe_call(search_soundcloud, base, 12)),
     ]
     done, pending = await asyncio.wait(
-        jobs, timeout=FULL_DEADLINE if full else VERSIONS_DEADLINE
+        [*jobs, catalog], timeout=FULL_DEADLINE if full else VERSIONS_DEADLINE
     )  # что не успело, не ждём
     for t in pending:
         t.cancel()
@@ -111,7 +112,7 @@ async def versions(
 
     refs = [Canon(artist, title, duration)]
     try:  # точная длительность и написание — из каталога
-        dz = await safe_call(deezer, base, 6)
+        dz = catalog.result() if catalog in done else []
         refs = [
             c
             for c in dz

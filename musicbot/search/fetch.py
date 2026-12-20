@@ -3,13 +3,15 @@
 import asyncio
 import logging
 import re
-from dataclasses import replace
+import time
+from dataclasses import dataclass, replace
 
 from .. import audiocache
 from ..download import (
     TOO_BIG,
     Downloaded,
     SearchResult,
+    audio_url,
     download,
     probe_duration,
     youtube_block_left,
@@ -94,6 +96,8 @@ async def resolve(
     if len(norm(title)) >= MIN_TITLE_ONLY:
         queries.append(title)
     queries = list(dict.fromkeys(q.strip() for q in queries if q.strip()))
+    if not queries:
+        return []
     pool: dict[str, SearchResult] = {}
 
     def usable(r: SearchResult) -> bool:
@@ -158,15 +162,76 @@ async def _wrong_length(d, meta: SearchResult) -> bool:
     return bool(real) and abs(real - meta.duration) > DURATION_GUARD
 
 
-async def fetch_audio(url: str, meta: SearchResult | None) -> "Downloaded":
-    """Скачивает трек. Сначала смотрит общий дисковый кэш: песня, которую уже кто-то скачивал, отдаётся сразу."""
+@dataclass
+class _Flight:
+    task: asyncio.Task[Downloaded]
+    waiters: int = 0
+
+
+_inflight: dict[tuple, _Flight] = {}
+
+
+def _discard(task: asyncio.Task[Downloaded]) -> None:
+    if not task.cancelled() and task.exception() is None:
+        task.result().cleanup()
+
+
+async def fetch_audio(url: str, meta: SearchResult | None) -> Downloaded:
+    """Бот, плеер и плейлисты делят одну загрузку. Каждый получает свою рабочую папку."""
+    url = audio_url(url)
+    key = (url, meta.artist, meta.title, meta.duration) if meta else (url,)
+    flight = _inflight.get(key)
+    if flight is None:
+        flight = _Flight(asyncio.create_task(_load_audio(url, meta)))
+        _inflight[key] = flight
+    flight.waiters += 1
+
+    def release(claimed=False):
+        flight.waiters -= 1
+        if not flight.waiters:
+            _inflight.pop(key)
+            if not claimed:
+                flight.task.add_done_callback(_discard)
+
+    try:
+        d = await asyncio.shield(flight.task)
+    except BaseException:
+        release()
+        raise
+    if flight.waiters == 1:
+        release(claimed=True)
+        return d
+    # Пока копируется файл, исходная папка нужна даже при отмене этого запроса.
+    copy = asyncio.create_task(asyncio.to_thread(audiocache.clone, d, DOWNLOAD_DIR))
+    copy.add_done_callback(lambda _: release())
+    try:
+        return await asyncio.shield(copy)
+    except asyncio.CancelledError:
+        copy.add_done_callback(_discard)
+        raise
+
+
+async def _load_audio(url: str, meta: SearchResult | None) -> Downloaded:
+    start = time.monotonic()
     hit = await asyncio.to_thread(audiocache.get, url, DOWNLOAD_DIR)
+    if (
+        hit
+        and meta
+        and meta.duration
+        and hit.duration
+        and abs(meta.duration - hit.duration) > DURATION_GUARD
+        and not is_mix_cut(meta.title)
+    ):
+        hit.cleanup()
+        hit = None
     if hit is not None:
         if meta and meta.title:
             hit.title, hit.artist = meta.title, meta.artist or hit.artist
+        logging.info("аудио: диск, %.3f с", time.monotonic() - start)
         return hit
     d = await _fetch_audio(url, meta)
     await asyncio.to_thread(audiocache.put, [url, d.origin], d)
+    logging.info("аудио: %s, %.2f с", d.source, time.monotonic() - start)
     return d
 
 
@@ -228,7 +293,12 @@ async def _fetch_audio(url: str, meta: SearchResult | None) -> "Downloaded":
         first_round = False
         if youtube_block_left():
             break  # другие версии нашлись бы тоже на YouTube; запасные источники ищут по названию сами
-        candidates = await resolve(meta, tried, 3)
+        try:
+            candidates = await resolve(meta, tried, 3)
+        except Exception as exc:
+            last = exc
+            logging.info("подбор версий не удался, пробуем по названию: %s", str(exc)[:120])
+            break
         if not candidates:
             break
     fallback_error: Exception | None = None

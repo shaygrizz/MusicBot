@@ -5,7 +5,7 @@ import logging
 from collections.abc import Awaitable, Callable
 
 from aiogram import Bot
-from aiogram.exceptions import TelegramRetryAfter
+from aiogram.exceptions import TelegramBadRequest, TelegramRetryAfter
 from aiogram.types import FSInputFile, InlineKeyboardButton, InlineKeyboardMarkup
 
 from . import db, download, favcache, search, texts
@@ -86,7 +86,7 @@ async def prepare_track(user_id: int, item: dict) -> dict:
     return {"lazy": source_key(item), "cover": item.get("cover") or "", "cached": cached, "d": d}
 
 
-async def _send_audio(bot: Bot, chat_id: int, audio, **kwargs):
+async def send_audio(bot: Bot, chat_id: int, audio, **kwargs):
     """Telegram ограничивает частоту сообщений: на «подождите N секунд» ждём и повторяем ту же песню."""
     for attempt in range(SEND_TRIES):
         try:
@@ -98,38 +98,63 @@ async def _send_audio(bot: Bot, chat_id: int, audio, **kwargs):
             await asyncio.sleep(e.retry_after + 0.5)
 
 
+def invalid_file(exc: TelegramBadRequest) -> bool:
+    msg = exc.message.lower()
+    return any(
+        marker in msg
+        for marker in (
+            "wrong file identifier",
+            "wrong remote file",
+            "file_id_invalid",
+            "file reference expired",
+            "file_reference_expired",
+            "invalid file id",
+            "file identifier is not specified",
+        )
+    )
+
+
 async def deliver_favorite(bot: Bot, chat_id: int, user_id: int, prep: dict, via: str = "bot") -> None:
+    """Общий путь отправки аудио из поиска, избранного и плейлистов."""
     cached, d = prep["cached"], prep["d"]
+    url, cover = prep["lazy"], prep["cover"]
     try:
         if cached:
             file_id, title, artist, duration = cached
-            play_id = await db.log_play(
-                user_id, title, artist, duration, "cache", prep["lazy"], "audio", prep["cover"], via=via
-            )
-            await _send_audio(
-                bot,
-                chat_id,
-                file_id,
-                title=title,
-                performer=artist,
-                duration=duration,
-                reply_markup=fav_keyboard(play_id, await db.fav_has(user_id, artist, title)),
-            )
-        else:
-            play_id = await db.log_play(
-                user_id, d.title, d.artist, d.duration, d.source, prep["lazy"], "audio", prep["cover"], via=via
-            )
-            sent = await _send_audio(
-                bot,
-                chat_id,
-                FSInputFile(d.path),
-                title=d.title,
-                performer=d.artist,
-                duration=d.duration,
-                thumbnail=FSInputFile(d.thumb) if d.thumb else None,
-                reply_markup=fav_keyboard(play_id, await db.fav_has(user_id, d.artist, d.title)),
-            )
-            await db.set_cached(f"audio:{prep['lazy']}", sent.audio.file_id, d.title, d.artist, d.duration)
+            play_id = await db.log_play(user_id, title, artist, duration, "cache", url, "audio", cover, via=via)
+            try:
+                await send_audio(
+                    bot,
+                    chat_id,
+                    file_id,
+                    title=title,
+                    performer=artist,
+                    duration=duration,
+                    reply_markup=fav_keyboard(play_id, await db.fav_has(user_id, artist, title)),
+                )
+                return
+            except TelegramBadRequest as exc:
+                if not invalid_file(exc):
+                    raise
+                await db.invalidate_file(file_id, play_id)
+                logging.info("Telegram отклонил file_id, отправляем файл заново")
+                meta = prep.get("meta") or download.SearchResult("", title, artist, duration, url, cover)
+                d = await search.fetch_audio(url, meta)
+        play_id = await db.log_play(user_id, d.title, d.artist, d.duration, d.source, url, "audio", cover, via=via)
+        sent = await send_audio(
+            bot,
+            chat_id,
+            FSInputFile(d.path),
+            title=d.title,
+            performer=d.artist,
+            duration=d.duration,
+            thumbnail=FSInputFile(d.thumb) if d.thumb else None,
+            reply_markup=fav_keyboard(play_id, await db.fav_has(user_id, d.artist, d.title)),
+        )
+        try:
+            await db.set_cached(f"audio:{url}", sent.audio.file_id, d.title, d.artist, d.duration)
+        except Exception:
+            logging.exception("аудио отправлено, но file_id не сохранился")
     finally:
         if d:
             d.cleanup()

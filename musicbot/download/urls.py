@@ -48,3 +48,21 @@ def extract_url(text: str) -> str | None:
 
 
 YT_ID_RE = re.compile(r"(?:v=|youtu\.be/|shorts/)([\w-]{11})")
+
+
+def audio_url(url: str) -> str:
+    """Для одной песни ссылки из поиска, с телефона и из браузера используют один кэш."""
+    try:
+        parsed = urllib.parse.urlsplit(url)
+        host = parsed.hostname
+    except ValueError:
+        return url
+    if host in {"youtu.be", "www.youtu.be"}:
+        vid = parsed.path.lstrip("/")
+    elif host in {"youtube.com", "www.youtube.com", "m.youtube.com", "music.youtube.com"} and parsed.path == "/watch":
+        vid = urllib.parse.parse_qs(parsed.query).get("v", [""])[0]
+    else:
+        return url
+    if not re.fullmatch(r"[a-zA-Z0-9_-]{11}", vid):
+        return url
+    return f"https://www.youtube.com/watch?v={vid}"
