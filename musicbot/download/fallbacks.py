@@ -214,8 +214,25 @@ def _hitmo_by_title(meta: SearchResult, workdir: Path):
     raise RuntimeError("hitmo: нет подходящей версии")
 
 
+def _audius_by_title(meta: SearchResult, workdir: Path):
+    from ..providers import audius
+
+    artist, title = _n(meta.artist), _n(meta.title)
+    if artist and title:
+        for track in audius.search(f"{meta.artist} {meta.title}", 12):
+            if _n(track["artist"]) != artist or _n(track["title"]) != title:
+                continue
+            if BAD_VERSION_RE.search(track["title"]) and not BAD_VERSION_RE.search(meta.title):
+                continue
+            if meta.duration and abs(track["duration"] - meta.duration) > 8:
+                continue
+            if re.fullmatch(r"[A-Za-z0-9_-]+", track["id"]):
+                return audius_download("audius://" + track["id"], "audio", workdir)
+    raise RuntimeError("Audius: нет подходящей версии")
+
+
 def title_fallbacks(url: str, kind: str, meta: SearchResult | None):
-    """Запасные способы по названию (не по ссылке): hitmotop, SoundCloud, затем dydki.
+    """Запасные способы по названию (не по ссылке): hitmotop, SoundCloud, Audius, затем dydki.
     hitmotop первый: отдаёт полную песню нужной длины за 5–20 с, а SoundCloud часто даёт DRM-защищённую запись или отрывок."""
     query = _sc_query(url, meta)
     if kind == "audio" and meta and meta.title:
@@ -223,4 +240,5 @@ def title_fallbacks(url: str, kind: str, meta: SearchResult | None):
     if kind == "audio" and query:
         yield "soundcloud", (lambda wd: _soundcloud(query, kind, wd, meta)), False
     if kind == "audio" and meta and meta.title and meta.artist:
+        yield "audius", (lambda wd: _audius_by_title(meta, wd)), False
         yield "dydki", (lambda wd: _dydki(meta, wd)), False  # последний шанс

@@ -87,6 +87,30 @@ def test_blocked_youtube_goes_straight_to_fallbacks(monkeypatch, result):
     assert names[0] == "hitmo"
 
 
+def test_blocked_retry_skips_fast_audio(monkeypatch):
+    monkeypatch.setattr(youtube, "_blocked_until", time.time() + 60)
+    names = [name for name, _, _ in chain._strategies(YT, "audio", None, False, True)]
+    assert names[0] == "yt-dlp"
+    assert "parallel" not in names
+
+
+def test_audius_title_fallback(monkeypatch, result, tmp_path):
+    from musicbot.providers import audius
+
+    match = dict(title="Song", artist="Artist", duration=200, id="ok")
+    tracks = [dict(match, id="bad", **change) for change in (
+        dict(artist="Other"), dict(title="Other"), dict(duration=30), dict(title="Song (Remix)")
+    )]
+    monkeypatch.setattr(audius, "search", lambda q, limit: tracks)
+    monkeypatch.setattr(audius, "download", lambda key, path: path.write_text(key))
+    methods = {n: run for n, run, _ in chain._strategies("title://", "audio", result("Song", "Artist", 200))}
+    with pytest.raises(RuntimeError, match="Audius"):
+        methods["audius"](tmp_path)
+    tracks.append(match)
+    path, _ = methods["audius"](tmp_path)
+    assert path.read_text() == "ok"
+
+
 def test_youtube_chain_order_when_not_blocked(result):
     names = [name for name, _, _ in chain._strategies(YT, "audio", result("Song", "Artist", 200))]
     assert names[:2] == ["parallel", "yt-dlp"]

@@ -55,7 +55,7 @@ def _strategies(url: str, kind: str, meta: SearchResult | None, fallbacks: bool 
         return
     is_yt = "youtube.com" in url or "youtu.be" in url
     if is_yt and (ignore_block or not youtube_block_left()):
-        if kind == "audio":
+        if kind == "audio" and not youtube_block_left():
             yield "parallel", (lambda wd: fast_audio(url, wd)), True
         yield "yt-dlp", (lambda wd: ytdlp_run(url, kind, wd, meta)), True
         if cookies_usable():
