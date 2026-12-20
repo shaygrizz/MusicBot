@@ -5,7 +5,7 @@ import html
 import logging
 import os
 import secrets
-import time
+from dataclasses import asdict
 from pathlib import Path
 
 from aiogram import Bot, F, Router
@@ -21,7 +21,6 @@ BATCH = int(os.getenv("PLAYLIST_BATCH", "10"))  # столько песен за
 SHOWN = 10  # столько названий показываем в сообщении
 MISSED_SHOWN = 15  # столько ненайденных песен перечисляем в итоге
 READ_TIMEOUT = 45
-STORE_TTL = 3600
 INBOX_QUIET = 2.0  # пересланные песни приходят по одной: ждём паузу и показываем одно общее сообщение
 TG_DOWNLOAD_MAX = 20 * 1024 * 1024  # больше Telegram не даёт боту скачать
 
@@ -29,8 +28,6 @@ TG_DOWNLOAD_MAX = 20 * 1024 * 1024  # больше Telegram не даёт бот
 _slots: asyncio.Semaphore | None = None
 JOBS = int(os.getenv("PLAYLIST_JOBS", "2"))
 
-stored: dict[str, tuple[int, float, playlists.Playlist]] = {}  # токен -> (пользователь, время, плейлист)
-links: dict[str, str] = {}  # токен кнопки «Весь плейлист» -> ссылка на плейлист
 jobs: dict[int, dict] = {}  # пользователь -> {"stop": bool, "task": Task}
 inbox: dict[int, dict] = {}  # пользователь -> пересланные песни, ждущие решения
 _background: set[asyncio.Task] = set()
@@ -43,14 +40,6 @@ def _spawn(coro) -> asyncio.Task:
     return task
 
 
-def _purge() -> None:
-    now = time.time()
-    for k in [k for k, (_, ts, _) in stored.items() if now - ts > STORE_TTL]:
-        stored.pop(k, None)
-    while len(links) > 2000:
-        links.pop(next(iter(links)))
-
-
 async def playlist_link(m: Message) -> dict | bool:
     """Фильтр: в тексте ссылка на плейлист или альбом. Найденное передаётся обработчику как found."""
     url = download.extract_url(m.text or "")
@@ -58,13 +47,12 @@ async def playlist_link(m: Message) -> dict | bool:
     return {"found": found} if found else False
 
 
-def whole_playlist_button(url: str) -> InlineKeyboardButton | None:
+async def whole_playlist_button(url: str) -> InlineKeyboardButton | None:
     """Под ссылкой на песню из плейлиста (watch?v=…&list=…): кнопка, чтобы взять весь плейлист."""
     lid = playlists.playlist_of_single(url)
     if not lid:
         return None
-    key = secrets.token_urlsafe(6)
-    links[key] = f"https://www.youtube.com/playlist?list={lid}"
+    key = await db.save_button("plr", f"https://www.youtube.com/playlist?list={lid}")
     return InlineKeyboardButton(text=texts.say("pl_whole"), callback_data=f"plr:{key}")
 
 
@@ -96,7 +84,6 @@ def _keyboard(tok: str, pl: playlists.Playlist) -> InlineKeyboardMarkup:
 
 
 async def show_playlist(m: Message, kind: str, ident: str) -> None:
-    _purge()
     status = await m.answer(texts.say("pl_reading"))
     try:
         pl = await asyncio.wait_for(asyncio.to_thread(playlists.read, kind, ident), READ_TIMEOUT)
@@ -108,8 +95,7 @@ async def show_playlist(m: Message, kind: str, ident: str) -> None:
         await status.edit_text(texts.say("pl_empty"))
         return
     logging.info("плейлист %r (%s): %d песен%s", pl.title, pl.source, len(pl.tracks), ", обрезан" if pl.cut else "")
-    tok = secrets.token_urlsafe(6)
-    stored[tok] = (m.chat.id, time.time(), pl)
+    tok = await db.save_button("pl", asdict(pl))
     await status.edit_text(_summary(pl), parse_mode=ParseMode.HTML, reply_markup=_keyboard(tok, pl))
 
 
@@ -126,7 +112,7 @@ async def on_whole_playlist(cb: CallbackQuery):
     if not allowed(cb.from_user.id):
         await cb.answer()
         return
-    url = links.get(cb.data.split(":", 1)[1])
+    url = await db.get_button("plr", cb.data.split(":", 1)[1])
     found = playlists.classify(url) if url else None
     if not found:
         await cb.answer(texts.say("expired"), show_alert=True)
@@ -166,7 +152,7 @@ async def _send_job(bot: Bot, chat_id: int, uid: int, tok: str, pl: playlists.Pl
             )
         nxt = offset + BATCH
         rows = []
-        if nxt < len(pl.tracks) and not job["stop"] and tok in stored:
+        if nxt < len(pl.tracks) and not job["stop"] and await db.get_button("pl", tok):
             n = min(BATCH, len(pl.tracks) - nxt)
             rows.append([InlineKeyboardButton(text=texts.say("pl_next", n=n), callback_data=f"pl:s:{tok}:{nxt}")])
         text = texts.say("pl_stopped") if job["stop"] else texts.say("pl_done", sent=len(batch) - failed, n=len(batch))
@@ -211,19 +197,20 @@ async def on_playlist_button(cb: CallbackQuery, bot: Bot):
             job["stop"] = True
         await cb.answer(texts.say("pl_stopping"))
         return
-    entry = stored.get(tok)
+    entry = await db.get_button("pl", tok)
     if not entry:
         await cb.answer(texts.say("expired"), show_alert=True)
         return
-    pl = entry[2]
     if action == "x":
-        stored.pop(tok, None)
+        await db.delete_button("pl", tok)
         await cb.answer()
         try:
             await cb.message.delete()
         except Exception:
             pass
         return
+    entry["tracks"] = [playlists.Track(**track) for track in entry["tracks"]]
+    pl = playlists.Playlist(**entry)
     if action == "f":
         added = await db.fav_add_many(uid, [t.as_item() for t in pl.tracks], "bot")
         await cb.answer(texts.say("pl_fav_done", n=added, total=len(pl.tracks)), show_alert=True)

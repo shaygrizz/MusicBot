@@ -98,9 +98,10 @@ def test_audius_title_fallback(monkeypatch, result, tmp_path):
     from musicbot.providers import audius
 
     match = dict(title="Song", artist="Artist", duration=200, id="ok")
-    tracks = [dict(match, id="bad", **change) for change in (
-        dict(artist="Other"), dict(title="Other"), dict(duration=30), dict(title="Song (Remix)")
-    )]
+    tracks = [
+        dict(match, id="bad", **change)
+        for change in (dict(artist="Other"), dict(title="Other"), dict(duration=30), dict(title="Song (Remix)"))
+    ]
     monkeypatch.setattr(audius, "search", lambda q, limit: tracks)
     monkeypatch.setattr(audius, "download", lambda key, path: path.write_text(key))
     methods = {n: run for n, run, _ in chain._strategies("title://", "audio", result("Song", "Artist", 200))}

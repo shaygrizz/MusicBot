@@ -9,6 +9,7 @@ import shutil
 import time
 import urllib.parse
 import uuid
+from dataclasses import asdict
 
 from aiogram import BaseMiddleware, Bot, Dispatcher, F, Router
 from aiogram.enums import ParseMode
@@ -58,11 +59,6 @@ class LangMiddleware(BaseMiddleware):
         return await handler(event, data)
 
 
-# короткие токены для callback_data (лимит 64 байта) -> (url, метаданные из поиска)
-pending: dict[str, tuple[str, download.SearchResult | None]] = {}
-deep_queries: dict[str, str] = {}  # токен кнопки «Искать глубже» -> очищенный запрос
-# токен кнопки «Все версии» -> (исполнитель, название, токен «Искать глубже», остальные ряды кнопок под списком)
-all_versions: dict[str, tuple[str, str, str | None, list[list[InlineKeyboardButton]]]] = {}
 # предзагрузка: url -> (время старта, задача скачивания аудио)
 prefetch: dict[str, tuple[float, asyncio.Task]] = {}
 PREFETCH_TOP = 2
@@ -118,12 +114,12 @@ def fmt_dur(sec: int) -> str:
     return f"{h}:{m:02d}:{s:02d}" if h else f"{m}:{s:02d}"
 
 
-def remember(url: str, meta: download.SearchResult | None = None) -> str:
-    key = uuid.uuid4().hex[:10]
-    pending[key] = (url, meta)
-    if len(pending) > 10000:  # полный список версий — до 40 кнопок за поиск
-        pending.pop(next(iter(pending)))
-    return key
+async def load_track(key: str) -> tuple[str, download.SearchResult | None] | None:
+    entry = await db.get_button("track", key)
+    if not entry:
+        return None
+    url, meta = entry
+    return url, download.SearchResult(**meta) if meta else None
 
 
 def decode_start_payload(payload: str) -> str | None:
@@ -474,7 +470,9 @@ async def on_media(m: Message, bot: Bot):
     await status.edit_text(
         texts.say("recognized", **fields),
         parse_mode=ParseMode.HTML,
-        reply_markup=results_keyboard(outcome.results, all_key=remember_all(rec.artist, rec.title, None, None)),
+        reply_markup=await results_keyboard(
+            outcome.results, all_key=await remember_all(rec.artist, rec.title, None, None)
+        ),
     )
     start_prefetch(outcome.results)
 
@@ -490,8 +488,8 @@ async def on_text(m: Message):
         if is_music_video(url):
             await run_link_music(m, url)
             return
-        kb = link_keyboard(url)
-        whole = playlist_bot.whole_playlist_button(url)  # песня из плейлиста: можно взять и весь список
+        kb = await link_keyboard(url)
+        whole = await playlist_bot.whole_playlist_button(url)  # песня из плейлиста: можно взять и весь список
         if whole:
             kb.inline_keyboard.append([whole])
         await m.answer(texts.say("ask_link"), reply_markup=kb)
@@ -506,13 +504,15 @@ def is_music_video(url: str) -> bool:
     return any(h in host for h in ("tiktok.com", "tt.site", "instagram.com"))
 
 
-def link_keyboard(url: str) -> InlineKeyboardMarkup:
+async def link_keyboard(url: str) -> InlineKeyboardMarkup:
     """Скачать ссылку как есть: звук из ролика или само видео."""
-    return InlineKeyboardMarkup(inline_keyboard=link_buttons(url, find_song=True))
+    return InlineKeyboardMarkup(inline_keyboard=await link_buttons(url, find_song=True))
 
 
-def link_buttons(url: str, audio_label: str | None = None, find_song: bool = False) -> list[list[InlineKeyboardButton]]:
-    key = remember(url)
+async def link_buttons(
+    url: str, audio_label: str | None = None, find_song: bool = False
+) -> list[list[InlineKeyboardButton]]:
+    key = await db.save_button("track", [url, None])
     rows = [
         [
             InlineKeyboardButton(text=audio_label or texts.say("btn_audio"), callback_data=f"dl:a:{key}"),
@@ -538,12 +538,9 @@ async def full_versions(artist: str, title: str):
     return await search.versions(artist, title, limit=40, per_kind=3, full=True)
 
 
-def remember_all(artist: str, title: str, deep_key: str | None, extra_rows: list | None) -> str:
-    key = uuid.uuid4().hex[:10]
-    all_versions[key] = (artist, title, deep_key, extra_rows or [])
-    if len(all_versions) > 500:
-        all_versions.pop(next(iter(all_versions)))
-    return key
+async def remember_all(artist: str, title: str, deep_key: str | None, extra_rows: list | None) -> str:
+    rows = [[btn.model_dump(exclude_none=True) for btn in row] for row in extra_rows or []]
+    return await db.save_button("allv", [artist, title, deep_key, rows])
 
 
 @router.callback_query(F.data == "noop")
@@ -557,11 +554,12 @@ async def on_all_versions(cb: CallbackQuery):
     if not allowed(cb.from_user.id):
         await cb.answer()
         return
-    entry = all_versions.get(cb.data.split(":", 1)[1])
+    entry = await db.get_button("allv", cb.data.split(":", 1)[1])
     if not entry:
         await cb.answer(texts.say("expired"), show_alert=True)
         return
-    artist, title, deep_key, extra_rows = entry
+    artist, title, deep_key, saved_rows = entry
+    extra_rows = [[InlineKeyboardButton(**btn) for btn in row] for row in saved_rows]
     await cb.answer()
     saved = None
     try:
@@ -576,7 +574,7 @@ async def on_all_versions(cb: CallbackQuery):
         if not outcome.results:
             raise LookupError("no versions")
         await cb.message.edit_reply_markup(
-            reply_markup=results_keyboard(outcome.results, deep_key, extra_rows=extra_rows)
+            reply_markup=await results_keyboard(outcome.results, deep_key, extra_rows=extra_rows)
         )
     except Exception:
         logging.exception("all versions failed")
@@ -594,7 +592,7 @@ async def on_find_song(cb: CallbackQuery):
     if not allowed(cb.from_user.id):
         await cb.answer()
         return
-    entry = pending.get(cb.data.split(":", 1)[1])
+    entry = await load_track(cb.data.split(":", 1)[1])
     if not entry:
         await cb.answer(texts.say("expired"), show_alert=True)
         return
@@ -630,7 +628,7 @@ async def on_find_song(cb: CallbackQuery):
     await status.edit_text(
         texts.say("versions_found" if guessed else "recognized", **fields),
         parse_mode=ParseMode.HTML,
-        reply_markup=results_keyboard(outcome.results),
+        reply_markup=await results_keyboard(outcome.results),
     )
     start_prefetch(outcome.results)
 
@@ -648,7 +646,7 @@ async def run_link_music(m: Message, url: str):
             d.cleanup()
     except Exception:
         logging.exception("link recognition failed")
-    raw = link_buttons(url, texts.say("btn_original_sound"))
+    raw = await link_buttons(url, texts.say("btn_original_sound"))
     if not rec:
         await status.edit_text(texts.say("link_not_recognized"), reply_markup=InlineKeyboardMarkup(inline_keyboard=raw))
         return
@@ -668,8 +666,8 @@ async def run_link_music(m: Message, url: str):
     await status.edit_text(
         texts.say("recognized", **fields),
         parse_mode=ParseMode.HTML,
-        reply_markup=results_keyboard(
-            outcome.results, extra_rows=raw, all_key=remember_all(rec.artist, rec.title, None, raw)
+        reply_markup=await results_keyboard(
+            outcome.results, extra_rows=raw, all_key=await remember_all(rec.artist, rec.title, None, raw)
         ),
     )
     start_prefetch(outcome.results)
@@ -684,9 +682,9 @@ async def run_search(m: Message, text: str):
         await wait.edit_text(texts.say("search_error"))
         return
     results = outcome.results
-    deep_key = remember_query(outcome.query or text)
+    deep_key = await db.save_button("deep", outcome.query or text)
     if not results:
-        deep_kb = results_keyboard([], deep_key)
+        deep_kb = await results_keyboard([], deep_key)
         if outcome.hint:
             await wait.edit_text(texts.say("catalog_hint", hint=outcome.hint), reply_markup=deep_kb)
         else:
@@ -708,24 +706,16 @@ async def run_search(m: Message, text: str):
             results = vers.results
             header = texts.say("versions_found", title=html.escape(first.title), artist=html.escape(first.artist))
             parse_mode = ParseMode.HTML
-            all_key = remember_all(first.artist, first.title, deep_key, None)
+            all_key = await remember_all(first.artist, first.title, deep_key, None)
     await wait.edit_text(
         header,
         parse_mode=parse_mode,
-        reply_markup=results_keyboard(results, deep_key, more=is_artist, all_key=all_key),
+        reply_markup=await results_keyboard(results, deep_key, more=is_artist, all_key=all_key),
     )
     start_prefetch(results)
 
 
-def remember_query(q: str) -> str:
-    key = uuid.uuid4().hex[:10]
-    deep_queries[key] = q
-    if len(deep_queries) > 500:
-        deep_queries.pop(next(iter(deep_queries)))
-    return key
-
-
-def results_keyboard(
+async def results_keyboard(
     results: list[download.SearchResult],
     deep_key: str | None = None,
     more: bool = False,
@@ -733,8 +723,8 @@ def results_keyboard(
     all_key: str | None = None,
 ) -> InlineKeyboardMarkup:
     rows = []
-    for r in results:
-        key = remember(r.url, r)
+    keys = await db.save_buttons("track", [[r.url, asdict(r)] for r in results]) if results else []
+    for r, key in zip(results, keys):
         who = f"{r.artist[:20]} — " if r.artist else ""
         tag = f"{r.label}: " if r.label and r.label != "Original" else ""
         label = f"{search.ICONS.get(r.source, '🎵')} {tag}{who}{r.title}"[:50]
@@ -755,7 +745,7 @@ async def on_deep(cb: CallbackQuery):
     if not allowed(cb.from_user.id):
         await cb.answer()
         return
-    query = deep_queries.get(cb.data.split(":", 1)[1])
+    query = await db.get_button("deep", cb.data.split(":", 1)[1])
     if not query:
         await cb.answer(texts.say("expired"), show_alert=True)
         return
@@ -770,7 +760,7 @@ async def on_deep(cb: CallbackQuery):
     if not outcome.results:
         await cb.message.edit_text(texts.say("deep_nothing"))
         return
-    await cb.message.edit_text(texts.say("deep_found"), reply_markup=results_keyboard(outcome.results))
+    await cb.message.edit_text(texts.say("deep_found"), reply_markup=await results_keyboard(outcome.results))
     start_prefetch(outcome.results)
 
 
@@ -816,7 +806,7 @@ async def on_download(cb: CallbackQuery, bot: Bot):
         await cb.answer()
         return
     _, k, key = cb.data.split(":", 2)
-    entry = pending.get(key)
+    entry = await load_track(key)
     if not entry:
         await cb.answer(texts.say("expired"), show_alert=True)
         return

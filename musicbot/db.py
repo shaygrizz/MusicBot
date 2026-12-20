@@ -1,4 +1,6 @@
+import json
 import re
+import secrets
 import time
 
 import aiosqlite
@@ -48,6 +50,13 @@ CREATE TABLE IF NOT EXISTS disliked (
     until INTEGER NOT NULL,
     PRIMARY KEY(user_id, artist)
 );
+CREATE TABLE IF NOT EXISTS button_state (
+    token TEXT PRIMARY KEY,
+    kind TEXT NOT NULL,
+    expires INTEGER NOT NULL,
+    payload TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS button_expiry ON button_state(expires);
 CREATE TABLE IF NOT EXISTS search_cache (
     key TEXT PRIMARY KEY,
     ts INTEGER,
@@ -666,3 +675,40 @@ async def user_stats(user_id: int) -> dict:
         "top_artists": top_artists,
         "top_tracks": top_tracks,
     }
+
+
+BUTTON_TTL = 7 * 24 * 3600
+
+
+async def save_buttons(kind: str, payloads: list) -> list[str]:
+    """Короткие токены Telegram. Весь список треков записываем одной транзакцией."""
+    now = int(time.time())
+    keys = [secrets.token_urlsafe(16) for _ in payloads]
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("DELETE FROM button_state WHERE expires <= ?", (now,))
+        await db.executemany(
+            "INSERT INTO button_state(token, kind, expires, payload) VALUES (?, ?, ?, ?)",
+            [(key, kind, now + BUTTON_TTL, json.dumps(data, ensure_ascii=False)) for key, data in zip(keys, payloads)],
+        )
+        await db.commit()
+    return keys
+
+
+async def save_button(kind: str, payload) -> str:
+    return (await save_buttons(kind, [payload]))[0]
+
+
+async def get_button(kind: str, token: str):
+    async with aiosqlite.connect(DB_PATH) as db:
+        cur = await db.execute(
+            "SELECT payload FROM button_state WHERE token=? AND kind=? AND expires>?",
+            (token, kind, int(time.time())),
+        )
+        row = await cur.fetchone()
+    return json.loads(row[0]) if row else None
+
+
+async def delete_button(kind: str, token: str) -> None:
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("DELETE FROM button_state WHERE token=? AND kind=?", (token, kind))
+        await db.commit()
