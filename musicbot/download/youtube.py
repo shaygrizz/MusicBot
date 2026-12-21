@@ -3,10 +3,12 @@
 import asyncio
 import logging
 import os
+import re
 import subprocess
 import threading
 import time
 from concurrent.futures import Future, ThreadPoolExecutor, as_completed
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 
 import requests
@@ -15,15 +17,18 @@ import yt_dlp
 from .. import net, paths
 from .models import MAX_SIZE, SearchResult
 
-PARALLEL_PARTS = 6
+PARALLEL_PARTS = 3
 
-# YouTube закрыл IP сервера («not a bot»): ненадолго отключаем его для всех, чтобы не бить по закрытому адресу
-YT_BLOCK_TTL = 120  # секунд
+# Only a player challenge or rate limit pauses downloads. A single 403 can be an expired media URL.
+YT_BLOCK_TTL = 120
+MAX_PAUSE = 1800
+_state_lock = threading.Lock()
 _blocked_until = 0.0
-
-# блокировка всего IP: только этот признак. «Sign in to confirm your age» — возрастное ограничение одного ролика,
-# оно IP не закрывает; а «Requested format is not available» лечится другим клиентом YouTube
-BOT_BLOCK_MARKERS = ("not a bot",)
+_failures = 0
+_probing = False
+_reason = ""
+_accepted = 0
+_pauses = 0
 
 # ролик закрыт правообладателем, страной или удалён: другие «клиенты» YouTube не помогут, но сам YouTube не блокирует
 UNAVAILABLE_MARKERS = (
@@ -36,24 +41,83 @@ UNAVAILABLE_MARKERS = (
     "has been terminated",
 )
 
-BLOCKED_MESSAGE = "YouTube временно пропущен (недавняя блокировка IP)"
+BLOCKED_MESSAGE = "YouTube временно пропущен после отказа сервиса"
 
 # необязательный прокси для всего трафика YouTube (в том числе скачивания по прямой ссылке: она привязана к IP)
 YT_PROXY = os.getenv("YT_PROXY", "").strip()
 
 
-def block_youtube(seconds: float = YT_BLOCK_TTL) -> None:
-    global _blocked_until
-    _blocked_until = time.time() + seconds
+def block_youtube(seconds: float = YT_BLOCK_TTL, *, reason="Verification") -> None:
+    global _blocked_until, _failures, _reason, _pauses
+    with _state_lock:
+        now = time.time()
+        if now < _blocked_until:
+            return  # same failure reported by multiple layers or concurrent callers
+        _failures = min(5, _failures + 1)
+        pause = min(MAX_PAUSE, seconds * 2 ** (_failures - 1))
+        _blocked_until = now + pause
+        _reason = reason
+        _pauses += 1
+    logging.warning("YouTube: %s, пауза загрузок на %d с", reason, pause)
 
 
 def youtube_block_left() -> float:
-    """Сколько секунд ещё пропускаем YouTube после блокировки IP («not a bot»); 0 — не пропускаем."""
     return max(0.0, _blocked_until - time.time())
 
 
+def youtube_status():
+    with _state_lock:
+        return {
+            "pause": round(youtube_block_left()),
+            "reason": _reason,
+            "pauses": _pauses,
+            "received": _accepted,
+            "probing": _probing,
+            "pending": bool(_failures),
+        }
+
+
 def is_bot_block(message: str) -> bool:
-    return any(mk in message for mk in BOT_BLOCK_MARKERS)
+    return "not a bot" in message.lower() or bool(
+        re.search(r"(?i)\b(?:http(?: error)?[: ]+429|too many requests)\b", message)
+    )
+
+
+def note_refusal(message: str):
+    block_youtube(reason="Verification" if "not a bot" in message.lower() else "HTTP 429")
+
+
+@contextmanager
+def player_request():
+    """Only one real request may test recovery. Never schedule synthetic probes."""
+    global _failures, _reason, _probing, _accepted
+    if youtube_block_left():
+        raise RuntimeError(BLOCKED_MESSAGE)
+    with _extract_slots:
+        with _state_lock:
+            if youtube_block_left() or _probing:
+                raise RuntimeError(BLOCKED_MESSAGE)
+            probe = bool(_failures)
+            _probing = probe
+            epoch = _pauses
+        try:
+            yield
+        except Exception as exc:
+            if is_bot_block(str(exc)):
+                note_refusal(str(exc))
+            raise
+        else:
+            with _state_lock:
+                _accepted += 1
+                if epoch == _pauses:
+                    _failures = 0
+                    _reason = ""
+                    if probe:
+                        logging.info("YouTube: доступ к плееру восстановлен")
+        finally:
+            if probe:
+                with _state_lock:
+                    _probing = False
 
 
 def is_unavailable(message: str) -> bool:
@@ -129,9 +193,7 @@ def cookies_usable() -> bool:
 
 
 def youtube_opts(opts: dict) -> dict:
-    """Общее для всех обращений к YouTube: куки (если положены в DATA_DIR), JS-движок для разбора страницы
-    и IPv4. Без этого YouTube чаще отвечает «Sign in to confirm you're not a bot»: подсетям IPv6 дата-центров
-    он доверяет меньше, а без JS-движка запросы выглядят не как у браузера."""
+    """Настройки среды для yt-dlp. Доступность конкретного ролика определяет YouTube."""
     out = dict(opts)
     if cookies_usable():
         out["cookiefile"] = str(COOKIES_FILE)
@@ -152,7 +214,7 @@ INFO_TTL = 3 * 3600
 
 
 # прогрев и предзагрузка запрашивают ссылки пачками; без ограничения YouTube быстрее решит, что мы бот, и закроет IP
-_extract_slots = threading.BoundedSemaphore(int(os.getenv("YT_EXTRACT_PARALLEL", "3")))
+_extract_slots = threading.BoundedSemaphore(max(1, int(os.getenv("YT_EXTRACT_PARALLEL", "1"))))
 
 
 _info_lock = threading.Lock()
@@ -183,24 +245,23 @@ def _yt_info(url: str) -> dict:
 
 
 def _extract_info(url: str) -> dict:
+    if youtube_block_left():
+        raise RuntimeError(BLOCKED_MESSAGE)
     hit = _info_cache.get(url)
     if hit and time.time() - hit[0] < INFO_TTL:
         return hit[1]
-    if youtube_block_left():
-        raise RuntimeError(BLOCKED_MESSAGE)
     opts = youtube_opts(
-        {"quiet": True, "no_warnings": True, "noplaylist": True, "socket_timeout": 12, "format": YT_AUDIO_FORMAT}
+        {
+            "quiet": True,
+            "no_warnings": True,
+            "noplaylist": True,
+            "socket_timeout": 12,
+            "format": YT_AUDIO_FORMAT,
+            "extractor_retries": 0,
+        }
     )
-    with _extract_slots:
-        if youtube_block_left():
-            raise RuntimeError(BLOCKED_MESSAGE)
-        try:
-            with yt_dlp.YoutubeDL(opts) as ydl:
-                info = ydl.extract_info(url, download=False)
-        except Exception as e:
-            if is_bot_block(str(e)):
-                block_youtube()  # прогрев и предзагрузка тоже узнают о блокировке и перестают бить по закрытому IP
-            raise
+    with player_request(), yt_dlp.YoutubeDL(opts) as ydl:
+        info = ydl.extract_info(url, download=False)
     if "entries" in info:
         info = info["entries"][0]
     with _info_lock:
@@ -301,8 +362,10 @@ def ytdlp_run(
         "extractor_retries": 2,
         "socket_timeout": 20,
     }
-    if "youtube.com" in url or "youtu.be" in url:
+    is_yt = "youtube.com" in url or "youtu.be" in url
+    if is_yt:
         opts = youtube_opts(opts)
+        opts.update(extractor_retries=0, retries=1, concurrent_fragment_downloads=3)
     if kind == "audio":
         opts["format"] = YT_AUDIO_FORMAT + "/best"
     else:
@@ -313,7 +376,7 @@ def ytdlp_run(
             opts["postprocessors"] = [{"key": "FFmpegThumbnailsConvertor", "format": "jpg", "when": "before_dl"}]
     opts.update(extra or {})
 
-    with yt_dlp.YoutubeDL(opts) as ydl:
+    with player_request() if is_yt else nullcontext(), yt_dlp.YoutubeDL(opts) as ydl:
         info = ydl.extract_info(url, download=True)
         if "entries" in info:
             info = info["entries"][0]

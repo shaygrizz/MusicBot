@@ -97,7 +97,7 @@ Tests run offline: catalog and source responses are faked, so they are fast and 
 
 A `Dockerfile` is included. The image bundles Python 3.12, Node.js (yt-dlp's JS runtime) and ffmpeg. The bot now runs on Bothost: mount persistent storage at `/data` and set `BOT_TOKEN` and the other variables (`DATA_DIR`, `WEBAPP_HOST`, `WEBAPP_PORT`, `WEBAPP_URL`, `ADMIN_USERS`, `SEARCH_FAST_DEADLINE`) in the host's settings.
 
-YouTube often blocks data-center IPs. If downloads fail with a "not a bot" error, place a `cookies.txt` exported from a logged-in browser in `DATA_DIR`.
+A YouTube verification challenge or HTTP 429 pauses player access for 2 minutes. Repeated refusals double the delay up to 30 minutes. The next user request tests recovery. The admin Search tab shows the last observed player state and the remaining pause. Metadata search, local files and other audio providers continue to work. A personal YouTube session is not required and may expose your account to restrictions.
 
 ## Disclaimer
 

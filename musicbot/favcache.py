@@ -137,6 +137,8 @@ async def prefetch(user_id: int, artist: str, title: str, duration: int = 0, cov
                 title,
                 str(e)[:150],
             )
+            if download.youtube_block_left() or attempt + 1 == PREFETCH_TRIES:
+                return
             await asyncio.sleep(5 * (attempt + 1))
 
 
@@ -148,6 +150,8 @@ async def backfill(user_id: int, favs: list[dict]) -> None:
     _backfilling.add(user_id)
     try:
         for f in favs[:BACKFILL_MAX]:
+            if download.youtube_block_left():
+                break
             if not has(user_id, f["artist"], f["title"]):
                 await prefetch(
                     user_id, f["artist"], f["title"], f.get("duration") or 0, f.get("cover") or "", f.get("url") or ""

@@ -5,6 +5,7 @@ import re
 
 from ..download import (
     SearchResult,
+    youtube_block_left,
 )
 from ..textutil import norm
 from .catalogs import deezer
@@ -86,7 +87,9 @@ async def versions(
     T = asyncio.create_task
     catalog = T(safe_call(deezer, base, 6))
     jobs = [T(safe_call(search_ytm_top, base)), T(safe_call(search_ytm, base, "songs", "ytm"))]
-    for suffix in queries:  # версии чаще всего лежат как ролики, поэтому ищем среди «videos»
+    for suffix in (
+        [] if youtube_block_left() else queries
+    ):  # версии чаще всего лежат как ролики, поэтому ищем среди «videos»
         jobs.append(T(safe_call(search_ytm, f"{base} {suffix}".strip(), "videos", "ytmv")))
     jobs += [
         T(safe_call(search_audius, base)),

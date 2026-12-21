@@ -24,7 +24,7 @@ from aiohttp import ClientSession, ClientTimeout, web
 from .. import __version__, audiocache, charts, db, download, favcache, net, paths, recordings, search, texts
 from .. import favorites as favlib  # внутри make_app есть обработчик с именем favorites
 from ..download import Downloaded, SearchResult
-from ..download.youtube import YT_PROXY
+from ..download.youtube import YT_PROXY, note_refusal, youtube_status
 from ..providers import clips
 from ..search import fetch as fetch_mod
 from ..search import lrclib
@@ -556,7 +556,10 @@ def make_app(bot: Bot | None, bot_token: str, bot_username: str, allowed: set[in
             tz = max(-14 * 60, min(14 * 60, int(request.query["tzo"])))
         except (KeyError, ValueError):
             tz = None
-        return web.json_response(await db.admin_overview(tz))
+        report = await db.admin_overview(tz)
+        if "quality" in report:
+            report["quality"]["youtube"] = youtube_status()
+        return web.json_response(report)
 
     async def admin_user(request: web.Request):
         await admin_only(request)
@@ -920,14 +923,8 @@ def make_app(bot: Bot | None, bot_token: str, bot_username: str, allowed: set[in
             )
         if items:
             top = versions[items[0]["vid"]][2]
-            if _is_youtube(top.url):
-                # YouTube играет потоком и сам попадает в кэш по ходу: заранее нужна только ссылка на звук,
-                # а полная загрузка параллельно с потоком делила бы канал и качала песню дважды
-                favcache.spawn(download.warm(top.url))
-            else:
+            if not _is_youtube(top.url) and not top.url.startswith("lazy://"):
                 favcache.spawn(_prefetch_version(user["id"], items[0]["vid"], top))
-        for it in items[1:3]:  # остальным версиям заранее достаём ссылку на звук: переключение тоже будет быстрым
-            favcache.spawn(download.warm(versions[it["vid"]][2].url))
         return web.json_response({"items": items})
 
     async def stream(request: web.Request):
@@ -990,6 +987,8 @@ def make_app(bot: Bot | None, bot_token: str, bot_username: str, allowed: set[in
                 up.release()
                 download.forget(url)  # ссылка протухла — извлекаем заново
                 continue
+            if up.status == 429:
+                note_refusal("HTTP 429")
             if up.status not in (200, 206):
                 up.release()
                 raise RuntimeError(f"YouTube ответил {up.status}")

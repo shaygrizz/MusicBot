@@ -82,7 +82,7 @@ async def _to_db(key: str, out: Outcome) -> None:
 
 
 # меняется, когда меняются правила поиска: старые сохранённые выдачи после выкатки просто перестают находиться
-DB_KEY_VERSION = "v5|"
+DB_KEY_VERSION = "v6|"
 PARTIAL_TTL = 600  # неполная выдача живёт 10 минут и только в памяти: источник мог просто запнуться
 _background: set[asyncio.Task] = set()
 
@@ -141,20 +141,24 @@ async def _search_impl(query: str, limit: int, deep: bool, fast_only: bool = Fal
         "art": T(safe_call(deezer_artist, q, 25 if deep else 12)),
     }
     # asyncio-отмена не останавливает сетевые запросы, уже переданные в пул потоков.
+    paused = bool(youtube_block_left())
     slow = {}
     if not fast_only:
         slow = {
-            "ytmv": T(safe_call(search_ytm, q, "videos", "ytmv")),
-            "yt": T(safe_call(search_youtube, q, 10 if deep else 5)),
             "sc": T(safe_call(search_soundcloud, q, 15 if deep else 8)),
             "au": T(safe_call(search_audius, q)),
             "hm": T(safe_call(search_hitmo, q)),
         }
-        if len(words) >= 4:  # похоже на строчку из песни — ищем ещё и «текстовые» ролики
+        if not paused:
+            slow["ytmv"] = T(safe_call(search_ytm, q, "videos", "ytmv"))
+            slow["yt"] = T(safe_call(search_youtube, q, 10 if deep else 5))
+        if not paused and len(words) >= 4:  # похоже на строчку из песни — ищем ещё и «текстовые» ролики
             slow["lyr"] = T(safe_call(search_ytm, q + " lyrics", "videos", "ytmv"))
-        if deep:
+        if deep or paused:
             slow["archive"] = T(safe_call(archive.search, q, 5))
+        if deep:
             slow["gen"] = T(safe_call(genius, q))
+        if deep and not paused:
             slow["oa"] = T(safe_call(search_ytm, q + " official audio", "videos", "ytmv"))
             slow["lyr2"] = T(safe_call(search_ytm, q + " lyrics", "songs", "ytm"))
     lyric = T(safe_call(lyric_candidates, q)) if len(words) >= LYRIC_MIN_WORDS and not fast_only else None
@@ -212,6 +216,8 @@ async def _search_impl(query: str, limit: int, deep: bool, fast_only: bool = Fal
     # шаг 2 стартует сразу, не дожидаясь остальных источников: по точным названиям из каталога
     # ищем скачиваемые версии (то, что не нашлось по сырому запросу)
     def followups(limit):
+        if paused:
+            return []
         queries = dict.fromkeys(f"{c.artist} {c.title}".strip() for c in canons_dz[:limit])
         return [query for query in queries if query.casefold() != q.casefold()]
 

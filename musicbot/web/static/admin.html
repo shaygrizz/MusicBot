@@ -349,6 +349,12 @@ function qualityTab(d) {
   }
   tiles.append(tile("Telegram files", num(q.cached), num(q.indexed)+" indexed recordings"),
     tile("Cached sends", num(s["Telegram cache"]?.ok), "Recent Telegram file reuse"));
+  const yt = q.youtube;
+  if (yt) {
+    const status = yt.pause ? "Paused · "+yt.pause+" s" : yt.probing ? "Checking" :
+      yt.pending ? "Retry on demand" : yt.received ? "Responded" : "Not tested";
+    tiles.append(tile("YouTube player", status, (yt.reason ? yt.reason+" · " : "")+num(yt.pauses)+" pauses · "+num(yt.received)+" player responses"));
+  }
   const rows = Object.entries(s).sort(([a],[b]) => a.localeCompare(b));
   const sources = rows.filter(([k]) => k.includes(" · "));
   const main = rows.filter(([k]) => !k.includes(" · "));

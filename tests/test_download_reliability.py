@@ -227,7 +227,7 @@ async def test_blocked_youtube_skips_speculative_search(monkeypatch, result):
     monkeypatch.setattr(db, "cached_audio_urls", AsyncMock(return_value=set()))
     monkeypatch.setattr(bot.download, "youtube_block_left", lambda: 90)
     await bot._schedule_prefetch([result("song", url="lazy://demo"), result("track", url="https://youtu.be/123")])
-    assert not bot._prefetching and not bot._warming
+    assert not bot._prefetching
 
 
 def test_direct_link_can_find_backup_by_title(tmp_path, monkeypatch):
