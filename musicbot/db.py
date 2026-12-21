@@ -748,3 +748,15 @@ async def delete_button(kind: str, token: str) -> None:
     async with aiosqlite.connect(DB_PATH) as db:
         await db.execute("DELETE FROM button_state WHERE token=? AND kind=?", (token, kind))
         await db.commit()
+
+
+async def recently_offered(url: str) -> bool:
+    """Only warm a reviewed clip when its source was offered within the last day."""
+    cutoff = int(time.time()) + BUTTON_TTL - 86400
+    prefix = json.dumps([url])[:-1] + ","
+    async with aiosqlite.connect(DB_PATH) as conn:
+        cur = await conn.execute(
+            "SELECT 1 FROM button_state WHERE expires>? AND kind='track' AND instr(payload, ?)=1 LIMIT 1",
+            (cutoff, prefix),
+        )
+        return await cur.fetchone() is not None

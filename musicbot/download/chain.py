@@ -12,7 +12,7 @@ import yt_dlp
 
 from .. import ffmpeg, metrics
 from ..paths import DOWNLOAD_DIR
-from ..providers import archive
+from ..providers import archive, clips
 from .fallbacks import audius_download, hitmo_download, tikwm, title_fallbacks
 from .media import MAX_LEADING_SILENCE, fetch_thumb, fetch_thumb_bytes, leading_silence, probe_duration, to_mp3
 from .models import MAX_SIZE, Downloaded, SearchResult
@@ -48,6 +48,9 @@ def _strategies(url: str, kind: str, meta: SearchResult | None, fallbacks: bool 
     ignore_block=True — пробуем YouTube, даже если недавно он нас блокировал (последний шанс)."""
     if url == "title://":
         yield from title_fallbacks(url, kind, meta)
+        return
+    if url in clips.PAGES and kind == "audio":
+        yield "official clip", (lambda wd: clips.download(url, wd)), False
         return
     if url.startswith("ia://"):
         yield "archive", (lambda wd: archive.download(url, kind, wd)), False

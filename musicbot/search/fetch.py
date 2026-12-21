@@ -17,6 +17,7 @@ from ..download import (
     youtube_block_left,
 )
 from ..paths import DOWNLOAD_DIR
+from ..providers import clips
 from ..textutil import BAD_VERSION_RE, core_title, flat, is_mix_cut, latin, norm, same_artist
 from .engine import search
 from .models import is_lazy
@@ -246,6 +247,9 @@ async def _load_audio(url: str, meta: SearchResult | None) -> Downloaded:
 async def _fetch_audio(url: str, meta: SearchResult | None) -> "Downloaded":
     """Не получилось по выбранной ссылке — пробует другие версии того же трека,
     и только потом запасные источники (SoundCloud, dydki). Ссылка без метаданных качается как есть."""
+    if url in clips.PAGES:
+        # Never pass a different edit to the generic song resolver or store it under the album URL.
+        return await download(url, "audio", clips.PAGES[url].track(), fallbacks=False)
     if meta is None or not meta.title:
         return await download(url, "audio", meta)
     if is_mix_cut(meta.title):
