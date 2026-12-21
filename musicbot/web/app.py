@@ -25,6 +25,7 @@ from .. import __version__, audiocache, charts, db, download, favcache, net, pat
 from .. import favorites as favlib  # внутри make_app есть обработчик с именем favorites
 from ..download import Downloaded, SearchResult
 from ..download.youtube import YT_PROXY
+from ..providers import clips
 from ..search import fetch as fetch_mod
 from ..search import lrclib
 from ..textutil import core_title, latin, norm, same_artist
@@ -435,6 +436,8 @@ async def _get_file(uid: int, vid: str, r: SearchResult, background: bool = Fals
 
 def _track_source(artist: str, title: str, duration: int, url: str) -> str:
     """Ссылка, по которой /api/track качает песню: ролик YouTube или «ленивая» ссылка; остальное ищется по названию."""
+    if url in clips.PAGES:
+        return url
     return url if YT_WATCH_RE.match(url) or url.startswith("lazy://") else search.lazy_for(artist, title, duration)
 
 

@@ -4,4 +4,4 @@ from dotenv import load_dotenv
 
 load_dotenv()  # до импорта модулей, которые читают .env при загрузке
 
-__version__ = "1.1.0"
+__version__ = "1.1.1"

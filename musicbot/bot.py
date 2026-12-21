@@ -46,6 +46,7 @@ from . import (
     tunnel,
 )
 from .access import ALLOWED, allowed
+from .providers import clips
 from .web import app as webapp
 
 TOKEN = os.getenv("BOT_TOKEN", "")
@@ -123,8 +124,24 @@ async def _schedule_prefetch(results: list[download.SearchResult]) -> None:
         task.add_done_callback(lambda _, p=pool, url=r.url: p.pop(url, None))
 
 
+async def warm_recent_clip():
+    """Warm at most one recently requested alternative without delaying polling."""
+    if audiocache.MAX_BYTES <= 0:
+        return
+    try:
+        for clip in clips.CATALOG:
+            if await db.recently_offered(f"https://www.youtube.com/watch?v={clip.youtube_id}"):
+                await _schedule_prefetch([clip.track()])
+                break
+    except Exception:
+        logging.exception("Не удалось проверить недавние клипы")
+
+
 def start_prefetch(results: list[download.SearchResult]) -> None:
     if results and audiocache.MAX_BYTES > 0:
+        clip = clips.alternative(results[0], results[0].url)
+        if clip:
+            results = [clip.track(), *results]
         favcache.spawn(_schedule_prefetch(results[:8]))
 
 
@@ -159,6 +176,14 @@ async def start(m: Message, command: CommandObject):
     if not allowed(m.from_user.id):
         return
     await db.touch_user(m.from_user.id, m.from_user.full_name)
+    for clip in clips.CATALOG:
+        if command.args == "clip_" + clip.youtube_id:
+            start_prefetch([clip.track()])
+            await m.answer(
+                f"{clip.artist} — {clip.title}",
+                reply_markup=InlineKeyboardMarkup(inline_keyboard=[[await _clip_button(clip)]]),
+            )
+            return
     query = decode_start_payload(command.args or "")
     if query:
         await run_search(m, query)
@@ -709,6 +734,8 @@ async def run_search(m: Message, text: str, wait=None, *, from_tags=False):
         await wait.edit_text(texts.say("search_error"))
         return
     results = outcome.results
+    if not results and (clip := clips.for_query(text)):
+        results = [clip.track()]
     metrics.record("Search", started, "ok" if results else "Empty", "" if from_tags else text)
     deep_key = await db.save_button("deep", outcome.query or text)
     if not results:
@@ -734,6 +761,12 @@ async def run_search(m: Message, text: str, wait=None, *, from_tags=False):
     )
 
 
+async def _clip_button(clip: clips.Clip):
+    track = clip.track()
+    key = await db.save_button("track", [track.url, asdict(track)])
+    return InlineKeyboardButton(text=texts.say("clip_audio", time=fmt_dur(track.duration)), callback_data=f"dl:a:{key}")
+
+
 async def results_keyboard(
     results: list[download.SearchResult],
     deep_key: str | None = None,
@@ -743,6 +776,7 @@ async def results_keyboard(
 ) -> InlineKeyboardMarkup:
     rows = []
     keys = await db.save_buttons("track", [[r.url, asdict(r)] for r in results]) if results else []
+    offered = {r.url for r in results}
     for r, key in zip(results, keys):
         who = f"{r.artist[:20]} — " if r.artist else ""
         tag = f"{r.label}: " if r.label and r.label != "Original" else ""
@@ -750,6 +784,10 @@ async def results_keyboard(
         if r.duration:
             label += f" · {fmt_dur(r.duration)}"
         rows.append([InlineKeyboardButton(text=label, callback_data=f"dl:a:{key}")])
+        clip = clips.alternative(r, r.url)
+        if clip and clip.page not in offered:
+            offered.add(clip.page)
+            rows.append([await _clip_button(clip)])
     if all_key:
         rows.append([InlineKeyboardButton(text=texts.say("btn_all_versions"), callback_data=f"allv:{all_key}")])
     if deep_key:
@@ -914,10 +952,22 @@ async def _deliver_button(cb, bot, url, meta, kind, start):
                 metrics.record("Download", start, metrics.reason(e))
         logging.exception("download failed")
         message = texts.say("too_big" if "50 MB" in str(e) else "dl_fail")
+        keyboard = None
+        if phase == "Download" and "50 MB" not in str(e):
+            if clip := clips.alternative(meta, url):
+                message = texts.say("clip_available")
+                keyboard = InlineKeyboardMarkup(inline_keyboard=[[await _clip_button(clip)]])
+            elif url in clips.PAGES:
+                message = texts.say("clip_failed")
+                keyboard = InlineKeyboardMarkup(
+                    inline_keyboard=[[InlineKeyboardButton(text=texts.say("clip_open"), url=url)]]
+                )
+            elif metrics.reason(e) == "YouTube unavailable":
+                message = texts.say("dl_source_unavailable")
         if status:
-            await status.edit_text(message)
+            await status.edit_text(message, reply_markup=keyboard)
         else:
-            await cb.message.answer(message)
+            await cb.message.answer(message, reply_markup=keyboard)
         return
     if status:
         try:
@@ -1026,6 +1076,7 @@ async def main():
     except Exception:
         logging.exception("не удалось обновить описание бота")
     runner, tunnel_proc = await setup_webapp(bot, me.username)
+    favcache.spawn(warm_recent_clip())
     try:
         await dp.start_polling(bot)
     finally:
