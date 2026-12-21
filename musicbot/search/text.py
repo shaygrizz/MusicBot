@@ -60,3 +60,14 @@ def clean_query(q: str) -> str:
 
 def query_tokens(query: str) -> list[str]:
     return [t for t in (norm(w) for w in query.split()) if len(t) >= 2]
+
+
+def catalog_language(query: str) -> str:
+    """Названия в английской выдаче могут быть переведены или записаны латиницей."""
+    if re.search(r"[ぁ-ヿ]", query):
+        return "ja"
+    if re.search(r"[가-힣]", query):
+        return "ko"
+    if re.search(r"[一-鿿]", query):
+        return "zh_TW"
+    return "en"

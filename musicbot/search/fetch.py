@@ -58,6 +58,8 @@ def reject_reason(meta: SearchResult, r: SearchResult, loose: bool = False) -> s
     want = norm(title)
     # «Vienna - Live at Nassau Coliseum…» в каталоге и «Vienna (Live at Nassau Coliseum…)» на YouTube — одна запись:
     # третье сравнение не выбрасывает скобки, поэтому версия должна совпасть целиком (Astronomyy Remix ≠ Blackbear Remix)
+    if BAD_VERSION_RE.search(title) and flat(title) not in flat(r.title):
+        return "другое название"
     if want and want not in norm(r.title) and latin(title) not in latin(r.title) and flat(title) not in flat(r.title):
         return "другое название"
     names = artist_names(meta.artist)
@@ -99,6 +101,7 @@ async def resolve(
     if not queries:
         return []
     pool: dict[str, SearchResult] = {}
+    blocked = bool(youtube_block_left())
 
     def usable(r: SearchResult) -> bool:
         return r.url not in exclude and not is_lazy(r.url)
@@ -106,6 +109,8 @@ async def resolve(
     def strict() -> list[SearchResult]:
         good = [r for r in pool.values() if reject_reason(meta, r) is None]
         good.sort(key=lambda r: abs(r.duration - meta.duration) if (meta.duration and r.duration) else 999)
+        if blocked:
+            good.sort(key=lambda r: is_youtube(r.url))
         return good[:limit]
 
     partial: list[str] = []  # запросы, на которые YouTube Music не успел ответить (выдача неполная)
@@ -118,10 +123,13 @@ async def resolve(
             if usable(r):
                 pool.setdefault(r.url, r)
 
-    for query in queries:
-        await collect(query, fast=True)
-        if good := strict():
-            return good
+    # Быстрый режим ищет прямые ссылки только на YouTube. Во время блокировки
+    # сразу используем все источники и не тратим время на повторные запросы к нему.
+    if not blocked:
+        for query in queries:
+            await collect(query, fast=True)
+            if good := strict():
+                return good
     await collect(queries[0], fast=False)  # медленные источники: yt-dlp, SoundCloud
     if good := strict():
         return good
@@ -311,17 +319,18 @@ async def _fetch_audio(url: str, meta: SearchResult | None) -> "Downloaded":
         return d
     except Exception as e:
         fallback_error = e
-    # блокировка могла уже пройти или касаться не всех запросов: один последний раз пробуем сам YouTube.
-    # Песня из каталога (lazy) ссылки ещё не имеет — находим её версии на YouTube только теперь
+    # У каталожной записи нет собственной ссылки. Сохраняем и найденные прямые
+    # ссылки других площадок, даже если их поиск по названию уже ничего не дал.
     final: list[str] = [url] if youtube_skipped and not is_lazy(url) else []
     if not final and is_lazy(url) and youtube_block_left():
         try:
-            final = [c.url for c in await resolve(meta, tried, 2) if is_youtube(c.url)]
+            matches = await resolve(meta, tried, 2)
+            final = sorted((c.url for c in matches), key=is_youtube)
         except Exception as e:
             logging.info("последняя попытка: версии не найдены: %s", str(e)[:100])
     for link in final[:2]:
         try:
-            d = await download(link, "audio", meta, fallbacks=False, ignore_block=True)
+            d = await download(link, "audio", meta, fallbacks=False, ignore_block=is_youtube(link))
             if not await _wrong_length(d, meta):
                 d.title, d.artist = meta.title, meta.artist or d.artist
                 d.origin = link
