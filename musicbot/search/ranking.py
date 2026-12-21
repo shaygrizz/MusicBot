@@ -106,7 +106,13 @@ def same_track(a: SearchResult, b: SearchResult) -> bool:
 
 
 def merge(
-    pool: list[SearchResult], canons: list[Canon], query: str, limit: int, strict: bool = True
+    pool: list[SearchResult],
+    canons: list[Canon],
+    query: str,
+    limit: int,
+    strict: bool = True,
+    *,
+    prefer_backup: bool = False,
 ) -> list[SearchResult]:
     # Предварительная оценка не должна менять данные источников при следующей проверке.
     pool = [replace(r) for r in pool]
@@ -125,7 +131,14 @@ def merge(
         must = [t for t in tokens if t not in norm(canons[0].artist)]
         ref_dur = canons[0].duration
     seen_urls, kept = set(), []
-    for r in sorted(pool, key=lambda r: rank(r, query)):  # sorted стабильна: порядок источника сохраняется
+
+    def priority(r):
+        score = rank(r, query)
+        if prefer_backup and r.exact and r.source in ("sc", "hm", "au"):
+            return 0
+        return score
+
+    for r in sorted(pool, key=priority):  # sorted стабильна: порядок источника сохраняется
         if r.url in seen_urls or not is_relevant(r, tokens, strict, must, ref_dur):
             continue
         if any(same_track(k, r) for k in kept):
@@ -133,6 +146,6 @@ def merge(
         seen_urls.add(r.url)
         kept.append(r)
     # ремиксы Audius в общем рейтинге всегда внизу и вытеснились бы — оставляем им до двух мест в конце
-    au = [r for r in kept if r.source == "au"][:AU_RESERVE]
-    others = [r for r in kept if r.source != "au"]
+    au = [r for r in kept if r.source == "au" and not (prefer_backup and r.exact)][:AU_RESERVE]
+    others = [r for r in kept if r.source != "au" or (prefer_backup and r.exact)]
     return others[: max(0, limit - len(au))] + au

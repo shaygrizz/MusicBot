@@ -120,3 +120,32 @@ def test_named_remix_over_original(result):
 @pytest.mark.parametrize(("q", "lang"), [("夢中人", "zh_TW"), ("春と修羅", "ja"), ("새소년", "ko"), ("Кино", "en")])
 def test_localized_catalog(q, lang):
     assert catalog_language(q) == lang
+
+
+async def test_block_changes_search_cache_and_waits_for_matching_alternate(monkeypatch, result):
+    song = Canon("Silly", "Ich sag nicht ja", 244)
+    blocked = False
+
+    async def lookup(fn, *args):
+        if fn is engine.deezer:
+            return [song]
+        if fn is engine.search_ytm_top:
+            return [result(song.title, song.artist, 244, source="top", url="https://youtu.be/example")]
+        if fn is engine.search_soundcloud:
+            await asyncio.sleep(0.02)
+            return [result(song.title, song.artist, 244, source="sc", url="https://soundcloud.com/example/track")]
+        if fn is engine.deezer_artist:
+            await asyncio.sleep(0.01)
+        return []
+
+    monkeypatch.setattr(engine, "safe_call", lookup)
+    monkeypatch.setattr(engine, "youtube_block_left", lambda: 60 if blocked else 0)
+    monkeypatch.setattr(engine, "_search_cache", {})
+    monkeypatch.setattr(engine, "_from_db", AsyncMock(return_value=None))
+    monkeypatch.setattr(engine, "_to_db", AsyncMock())
+    q = "Silly Ich sag nicht ja"
+    assert (await engine.search(q)).results[0].source == "top"
+    blocked = True
+    out = await engine.search(q)
+    assert out.results[0].source == "sc" and out.results[0].exact
+    assert out.partial

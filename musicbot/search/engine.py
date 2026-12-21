@@ -10,6 +10,7 @@ from dataclasses import asdict
 from .. import db
 from ..download import (
     SearchResult,
+    youtube_block_left,
 )
 from ..textutil import flat, norm
 from .catalogs import canon_relevant, dedupe_canons, deezer, deezer_artist, genius, itunes, yandex
@@ -95,7 +96,7 @@ async def search(
     query: str, limit: int = 8, deep: bool = False, fast_only: bool = False, fresh: bool = False
 ) -> Outcome:
     """fresh=True — не брать сохранённую выдачу: прошлая была неполной (источник не успел ответить)."""
-    key = (clean_query(query).lower() or query.strip().lower(), limit, deep, fast_only)
+    key = (clean_query(query).lower() or query.strip().lower(), limit, deep, fast_only, bool(youtube_block_left()))
     hit = _search_cache.get(key)
     if hit and time.time() < hit[0] and not fresh:
         return hit[1]
@@ -159,12 +160,13 @@ async def _search_impl(query: str, limit: int, deep: bool, fast_only: bool = Fal
     # Долгая проверка исполнителя не должна задерживать однозначное «исполнитель + трек».
     waiting = set(fast.values())
     direct_match = False
+    allow_early = EARLY_EXIT and not deep and not youtube_block_left()
     while not (fast["dz"].done() and fast["art"].done()):
         left = start + FAST_DEADLINE - loop.time()
         if left <= 0 or finished(fast["art"]):
             break
         _, waiting = await asyncio.wait(waiting, timeout=left, return_when=asyncio.FIRST_COMPLETED)
-        if EARLY_EXIT and not deep and not finished(fast["art"]):
+        if allow_early and not finished(fast["art"]):
             named_refs = [
                 c
                 for key in ("dz", "it", "ym")
@@ -232,7 +234,7 @@ async def _search_impl(query: str, limit: int, deep: bool, fast_only: bool = Fal
     pending, early = set(group), direct_match
     while pending and not early and (left := deadline - loop.time()) > 0:
         _, pending = await asyncio.wait(pending, timeout=left, return_when=asyncio.FIRST_COMPLETED)
-        if EARLY_EXIT and not deep and pending and _good_enough(merge(*collect(), q, limit)):
+        if allow_early and pending and _good_enough(merge(*collect(), q, limit)):
             early = True
             break
     late = [k for k, t in fast.items() if not t.done()]
@@ -245,7 +247,7 @@ async def _search_impl(query: str, limit: int, deep: bool, fast_only: bool = Fal
     if early:
         late.append("точный трек найден раньше")
 
-    if not deep and slow and EARLY_EXIT and (early or _good_enough(merge(pool, canons, q, limit))):
+    if allow_early and slow and (early or _good_enough(merge(pool, canons, q, limit))):
         # быстрые источники уже нашли точный трек и есть из чего выбрать: медленные (yt-dlp, SoundCloud)
         # добавили бы только хвост выдачи, а ждать их — до SOFT_DEADLINE секунд
         for t in slow.values():
@@ -268,12 +270,14 @@ async def _search_impl(query: str, limit: int, deep: bool, fast_only: bool = Fal
     late += [k for k, t in slow.items() if not t.done() or t.cancelled()]
     logging.info("поиск %r: %.1f с, не успели: %s", q, loop.time() - start, ", ".join(late) or "никто")
 
+    # Не даём недоступному YouTube вытеснить равноценный источник при склейке дублей.
+    blocked = bool(youtube_block_left())
     if deep:
-        results = merge(pool, canons, q, 14, strict=False)
+        results = merge(pool, canons, q, 14, strict=False, prefer_backup=blocked)
     else:
-        results = merge(pool, canons, q, limit)
+        results = merge(pool, canons, q, limit, prefer_backup=blocked)
         if len(results) < 3:  # строгий фильтр оставил мало — ослабляем (например, строчка из песни)
-            results = merge(pool, canons, q, limit, strict=False)
+            results = merge(pool, canons, q, limit, strict=False, prefer_backup=blocked)
     # «исполнитель + название» в запросе — это не строчка из песни, поиск по тексту только внесёт шум
     named = any(norm(c.artist) in norm(q) and norm(c.title) in norm(q) for c in canons)
     short_title = bool(canons_dz) and len(words) < 5  # короткий запрос, по названию нашлось: это название, а не текст
@@ -329,5 +333,5 @@ async def _search_impl(query: str, limit: int, deep: bool, fast_only: bool = Fal
         ]
         hint = f"{canons[0].artist} — {canons[0].title}"
     # не запоминаем надолго выдачу, собранную без каталогов: главные источники могли просто запнуться
-    partial = bool(hint) or missed_main or catalog_missed or not canons
+    partial = blocked or bool(hint) or missed_main or catalog_missed or not canons
     return Outcome(results, hint, q, partial=partial)
