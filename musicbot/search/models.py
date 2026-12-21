@@ -8,7 +8,7 @@ from ..download import (
     SearchResult,
 )
 
-ICONS = {"top": "🎵", "ytm": "🎵", "ytmv": "🎬", "yt": "▶️", "sc": "☁️", "hm": "💿", "au": "🎧"}
+ICONS = {"ia": "🏛️", "top": "🎵", "ytm": "🎵", "ytmv": "🎬", "yt": "▶️", "sc": "☁️", "hm": "💿", "au": "🎧"}
 
 
 @dataclass
@@ -19,6 +19,7 @@ class Canon:
     title: str
     duration: int
     thumb: str = ""
+    isrc: str = field(default="", kw_only=True)
     rank: int = 0  # популярность в Deezer (больше — известнее); только для выбора среди кандидатов
 
 

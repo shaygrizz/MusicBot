@@ -1,0 +1,209 @@
+[popular]
+The Weeknd|Blinding Lights
+Taylor Swift|Cruel Summer
+Ed Sheeran|Shape of You
+Dua Lipa|Levitating
+Adele|Rolling in the Deep
+Billie Eilish|bad guy
+Harry Styles|As It Was
+Bruno Mars|Grenade
+Lady Gaga|Bad Romance
+Rihanna|Diamonds
+Katy Perry|Firework
+Michael Jackson|Billie Jean
+Queen|Bohemian Rhapsody
+Linkin Park|Numb
+Nirvana|Smells Like Teen Spirit
+Coldplay|Yellow
+Beyoncé|Halo
+Shakira|Whenever, Wherever
+Sia|Chandelier
+The Beatles|Here Comes the Sun
+Madonna|Like a Prayer
+Kendrick Lamar|HUMBLE.
+Drake|God's Plan
+Eminem|Lose Yourself
+Imagine Dragons|Believer
+Arctic Monkeys|Do I Wanna Know?
+Miley Cyrus|Flowers
+Olivia Rodrigo|drivers license
+Sabrina Carpenter|Espresso
+Ariana Grande|7 rings
+[ru]
+Хадн дадн|Мы сегодня дома
+Кино|Группа крови
+Земфира|Искала
+Сплин|Выхода нет
+ДДТ|Что такое осень
+Мумий Тролль|Владивосток 2000
+Наутилус Помпилиус|Крылья
+Агата Кристи|Сказочная тайга
+Король и Шут|Лесник
+Би-2|Полковнику никто не пишет
+Мельница|Дороги
+Звери|Районы-кварталы
+Монеточка|Каждый раз
+Дайте танк (!)|Люди
+Каста|Вокруг шум
+Noize MC|Вселенная бесконечна?
+МакSим|Знаешь ли ты
+Гости из будущего|Беги от меня
+Алла Пугачёва|Миллион алых роз
+Кино|Пачка сигарет
+[european]
+Silly|Ich sag nicht ja
+Lankum|The Wild Rover
+Jóhann Jóhannsson|Fordlândia
+Baiuca|Veleno
+Stromae|Alors on danse
+Angèle|Balance ton quoi
+Édith Piaf|La vie en rose
+Franco Battiato|Centro di gravità permanente
+Fabrizio De André|La canzone di Marinella
+Måneskin|Zitti e buoni
+Lucio Dalla|Caruso
+Rammstein|Sonne
+Nena|99 Luftballons
+Wir sind Helden|Denkmal
+Sigur Rós|Svefn-g-englar
+Björk|Jóga
+ABBA|Dancing Queen
+O-Zone|Dragostea Din Tei
+Kraftwerk|Das Model
+Jacques Brel|Ne me quitte pas
+[asian]
+青葉市子|いきのこり●ぼくら
+王菲|夢中人
+새소년|긴 꿈
+春ねむり|春と修羅
+Arooj Aftab|Baghon Main
+Huun-Huur-Tu|Ancestors
+宇多田ヒカル|First Love
+米津玄師|Lemon
+YOASOBI|夜に駆ける
+椎名林檎|丸ノ内サディスティック
+竹内まりや|プラスティック・ラブ
+BTS|Black Swan
+BLACKPINK|Pink Venom
+NewJeans|Ditto
+IU|밤편지
+周杰倫|七里香
+鄧麗君|月亮代表我的心
+王菲|紅豆
+Yiruma|River Flows in You
+Nusrat Fateh Ali Khan|Allah Hoo Allah Hoo
+[underground]
+KUUNATIC|Tītián
+Mdou Moctar|Tarhatazed
+YĪN YĪN|One Inch Punch
+Altın Gün|Goca Dünya
+Gigi Masin|Clouds
+Tigran Hamasyan|Vardavar
+Hatis Noit|Angelus Novus
+Lalalar|Yalnız Ölü Balıklar Akıntıyı Takip Eder
+Grouper|Heavy Water/I'd Rather Be Sleeping
+Tim Hecker|Virginal II
+Stars of the Lid|Requiem for Dying Mothers, Pt. 2
+Burial|Archangel
+Boards of Canada|Roygbiv
+Autechre|Eutow
+Oneohtrix Point Never|Chrome Country
+Andy Stott|Violence
+Forest Swords|The Weight of Gold
+DJ Shadow|Midnight in a Perfect World
+J Dilla|Time: The Donut of the Heart
+Madvillain|Accordion
+MF DOOM|Doomsday
+Aesop Rock|None Shall Pass
+clipping.|Story 2
+Death Grips|Hacker
+Danny Brown|Ain't It Funny
+SOPHIE|Is It Cold in the Water?
+Arca|Desafío
+Fever Ray|If I Had a Heart
+The Knife|Silent Shout
+Swans|Screen Shot
+[remix]
+GoGo Penguin|Kora (Cornelius Remix)
+Nusrat Fateh Ali Khan|Mustt Mustt (Massive Attack Remix)
+DVRST|Close Eyes (Slowed + Reverb)
+Kordhell|Murder In My Mind (Slowed + Reverb)
+Kordhell|SCOPIN (Slowed + Reverb)
+INTERWORLD|METAMORPHOSIS (Slowed + Reverb)
+Øneheart|snowfall (Slowed + Reverb)
+Billie Eilish|Ocean Eyes (Astronomyy Remix)
+Billie Eilish|Ocean Eyes (Blackbear Remix)
+Lana Del Rey|Summertime Sadness (Cedric Gervais Remix)
+Florence + The Machine|Spectrum (Say My Name) (Calvin Harris Remix)
+Mike Posner|I Took A Pill In Ibiza (Seeb Remix)
+Mr. Probz|Waves (Robin Schulz Remix)
+Saint Jhn|Roses (Imanbek Remix)
+OMI|Cheerleader (Felix Jaehn Remix)
+Kid Cudi|Day 'N' Nite (Crookers Remix)
+Major Lazer|Original Don (Flosstradamus Remix)
+Yeah Yeah Yeahs|Heads Will Roll (A-Trak Remix)
+The xx|On Hold (Jamie xx Remix)
+Tame Impala|Let It Happen (Soulwax Remix)
+[ost]
+Hans Zimmer|Time
+Hans Zimmer|Cornfield Chase
+Ramin Djawadi|Light of the Seven
+Ludwig Göransson|Can You Hear The Music
+Joe Hisaishi|One Summer's Day
+Yann Tiersen|Comptine d'un autre été, l'après-midi
+Howard Shore|Concerning Hobbits
+John Williams|Duel of the Fates
+Ennio Morricone|The Ecstasy of Gold
+Clint Mansell|Lux Aeterna
+Gustavo Santaolalla|The Last of Us
+Toby Fox|MEGALOVANIA
+Toby Fox|Hopes and Dreams
+C418|Sweden
+C418|Wet Hands
+Lena Raine|Resurrections
+Darren Korb|Good Riddance
+Christopher Larkin|City of Tears
+Mick Gordon|BFG Division
+Austin Wintory|Apotheosis
+[archive]
+Robert Johnson|Cross Road Blues
+Blind Willie Johnson|Dark Was the Night, Cold Was the Ground
+Bessie Smith|Downhearted Blues
+Billie Holiday|Strange Fruit
+Ella Fitzgerald|A-Tisket, A-Tasket
+Louis Armstrong|West End Blues
+Duke Ellington|Mood Indigo
+Count Basie|One O'Clock Jump
+Glenn Miller|In the Mood
+Benny Goodman|Sing, Sing, Sing
+Jelly Roll Morton|Black Bottom Stomp
+Django Reinhardt|Minor Swing
+Charlie Parker|Ornithology
+Thelonious Monk|Ruby, My Dear
+Miles Davis|So What
+John Coltrane|Giant Steps
+Lead Belly|Goodnight, Irene
+Woody Guthrie|This Land Is Your Land
+Vera Lynn|We'll Meet Again
+The Ink Spots|I Don't Want to Set the World on Fire
+[independent]
+Big Thief|Not
+Mitski|First Love / Late Spring
+Japanese Breakfast|Be Sweet
+Phoebe Bridgers|Motion Sickness
+Sufjan Stevens|Chicago
+Elliott Smith|Between the Bars
+Mac DeMarco|Chamber of Reflection
+Beach House|Space Song
+Neutral Milk Hotel|In the Aeroplane Over the Sea
+The Microphones|The Moon
+Mount Eerie|Real Death
+Car Seat Headrest|Drunk Drivers/Killer Whales
+The Mountain Goats|This Year
+Bon Iver|Holocene
+Fleet Foxes|White Winter Hymnal
+Angel Olsen|Shut Up Kiss Me
+Weyes Blood|Andromeda
+Pavement|Cut Your Hair
+Yo La Tengo|Autumn Sweater
+Slowdive|Sugar for the Pill

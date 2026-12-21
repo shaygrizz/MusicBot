@@ -16,6 +16,7 @@ from pathlib import Path
 SAMPLE_SECONDS = 15
 TOTAL_TIMEOUT = 24
 WORKER_TIMEOUT = 8
+_requests = asyncio.Semaphore(2)  # ограничивает число записей в памяти
 _slots = asyncio.Semaphore(2)  # одновременно до двух ffmpeg или процессов ShazamIO на весь бот
 
 HERE = Path(__file__).parent
@@ -37,6 +38,11 @@ _hits: dict[bytes, Recognized] = {}
 
 
 async def _run(*cmd: str, timeout: float) -> bytes:
+    async with _slots:
+        return await _execute(*cmd, timeout=timeout)
+
+
+async def _execute(*cmd: str, timeout: float) -> bytes:
     proc = await asyncio.create_subprocess_exec(
         *cmd, stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
     )
@@ -134,37 +140,87 @@ async def _ask_shazam(sample: Path, alternate: bool) -> Recognized | None:
     )
 
 
-async def _try_sample(src: Path, start: float, primary: bool) -> Recognized | None:
-    pcm = await _sample(src, start)
-    if not pcm.strip(b"\0"):  # пустой фрагмент или цифровая тишина
-        return None
+@dataclass
+class _Pending:
+    task: asyncio.Task[Recognized | None]
+    waiters: int = 0
+
+
+_pending: dict[tuple[bytes, int, bool], _Pending] = {}
+
+
+async def _identify(pcm: bytes, rate: int, primary: bool) -> Recognized | None:
+    # Независимая папка: первый клиент может отменить запрос и удалить свой файл.
+    with tempfile.TemporaryDirectory() as tmp:
+        sample = Path(tmp) / "sample.wav"
+        with wave.open(str(sample), "wb") as wav:
+            wav.setparams((1, 2, rate, 0, "NONE", "not compressed"))
+            wav.writeframes(pcm)
+        return await _ask_shazam(sample, primary)
+
+
+async def _match(pcm: bytes, rate: int, primary: bool = False) -> Recognized | None:
     key = hashlib.blake2b(pcm, digest_size=16).digest()
     if key in _hits:
         return _hits[key]
-    with tempfile.TemporaryDirectory(dir=src.parent) as tmp:
-        sample = Path(tmp) / "sample.wav"
-        with wave.open(str(sample), "wb") as wav:
-            wav.setparams((1, 2, 44100, 0, "NONE", "not compressed"))
-            wav.writeframes(pcm)
-        found = await _ask_shazam(sample, primary)
-    if found:
-        if len(_hits) >= 128:
-            _hits.pop(next(iter(_hits)))
-        _hits[key] = found
-    return found
+    job = (key, rate, primary)
+    item = _pending.get(job)
+    if item is None:
+        item = _pending[job] = _Pending(asyncio.create_task(_identify(pcm, rate, primary)))
+    item.waiters += 1
+    try:
+        found = await asyncio.shield(item.task)
+        if found and key not in _hits:
+            if len(_hits) >= 128:
+                _hits.pop(next(iter(_hits)))
+            _hits[key] = found
+        return found
+    finally:
+        item.waiters -= 1
+        if not item.waiters:
+            _pending.pop(job)
+            if not item.task.done():
+                item.task.cancel()
+                await asyncio.gather(item.task, return_exceptions=True)
+
+
+async def _correct_speed(pcm: bytes) -> Recognized | None:
+    # Ускорение или замедление на 10% вместе с высотой тона. Меняем только заголовок WAV.
+    tasks = [asyncio.create_task(_match(pcm, round(44100 / speed))) for speed in (0.9, 1.1)]
+    try:
+        for response in asyncio.as_completed(tasks):
+            try:
+                if found := await response:
+                    return found
+            except (_Unavailable, OSError, RuntimeError, ValueError, wave.Error) as e:
+                # Другая поправка уже выполняется и всё ещё может дать совпадение.
+                logging.warning("поправка скорости не удалась: %s", str(e)[:150] or type(e).__name__)
+    finally:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+    return None
 
 
 async def recognize(src: Path) -> Recognized | None:
-    """До трёх попыток, останавливаемся при первом совпадении. Общий срок включает очередь."""
+    """До трёх окон. У коротких записей после промаха пробуем поправку скорости в рамках общего срока."""
     try:
-        async with asyncio.timeout(TOTAL_TIMEOUT), _slots:
-            for i, start in enumerate(_starts(await _duration(src))):
+        async with asyncio.timeout(TOTAL_TIMEOUT), _requests:
+            length = await _duration(src)
+            retry = None
+            for i, start in enumerate(_starts(length)):
                 try:
-                    found = await _try_sample(src, start, i == 0)
-                    if found:
+                    pcm = await _sample(src, start)
+                    if not pcm.strip(b"\0"):
+                        continue
+                    if found := await _match(pcm, 44100, i == 0):
                         return found
+                    if retry is None and 5 <= length < 25:
+                        retry = pcm
                 except (OSError, RuntimeError, ValueError, wave.Error) as e:
                     logging.warning("распознавание с %.1f с не удалось: %s", start, str(e)[:150] or type(e).__name__)
+            if retry:
+                return await _correct_speed(retry)
     except _Unavailable as e:
         logging.warning("Shazam недоступен: %s", e)
     except TimeoutError:

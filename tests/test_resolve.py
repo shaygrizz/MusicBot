@@ -108,7 +108,7 @@ async def test_song_waits_out_a_youtube_block_and_is_tried_again(monkeypatch):
             raise RuntimeError("YouTube временно пропущен (недавняя блокировка IP)")
         return "file"
 
-    async def no_cache(item):
+    async def no_cache(item, user_id):
         return None
 
     slept = []
@@ -128,7 +128,7 @@ async def test_failure_without_a_block_is_not_retried(monkeypatch):
     async def fake_fetch(url, meta):
         raise RuntimeError("not found")
 
-    async def no_cache(item):
+    async def no_cache(item, user_id):
         return None
 
     monkeypatch.setattr(favorites, "_cached", no_cache)

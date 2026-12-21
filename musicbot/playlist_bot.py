@@ -369,7 +369,7 @@ async def on_inbox_button(cb: CallbackQuery, bot: Bot):
     for it in items:
         # тот же ключ, что посчитает избранное при отправке в чат: песня уйдёт по file_id мгновенно, без YouTube
         key = search.lazy_for(it["artist"], it["title"], it["duration"])
-        await db.set_cached(f"audio:{key}", it["file_id"], it["title"], it["artist"], it["duration"])
+        await db.set_cached(f"private:{uid}:{key}", it["file_id"], it["title"], it["artist"], it["duration"])
     await cb.answer()
     try:
         await cb.message.edit_text(texts.say("in_done", n=added, total=len(items)))

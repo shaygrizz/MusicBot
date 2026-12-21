@@ -20,6 +20,7 @@ class SearchResult:
     label: str = ""  # тип версии: Original, Remix, Live, Slowed…
     exact: bool = False  # точный трек: то же название и исполнитель без пометок, длительность как в каталоге
     loose: bool = False  # подобрана с мягкой проверкой длины: после скачивания сверяем с её собственной длиной
+    isrc: str = ""
 
 
 @dataclass

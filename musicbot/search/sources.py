@@ -2,19 +2,21 @@
 
 import asyncio
 import logging
+import time
 import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 
 import yt_dlp
 
+from .. import metrics
 from ..download import (
     SearchResult,
     get_ytm,
     search_ytdlp_sync,
     small_thumb,
 )
-from ..providers import audius, hitmo
+from ..providers import archive, audius, hitmo
 from .text import catalog_language
 
 # Зависший поиск не занимает потоки для чтения кэша и загрузки выбранного трека.
@@ -151,9 +153,18 @@ def finished(t: "asyncio.Task"):
 
 
 async def safe_call(fn, *args):
+    name = "Source · " + (
+        "Internet Archive" if fn is archive.search else getattr(fn, "__name__", "provider").removeprefix("search_")
+    )
+    if metrics.cooldown(name):
+        return []
+    started = time.monotonic()
     try:
         job = asyncio.get_running_loop().run_in_executor(_search_pool, fn, *args)
-        return await asyncio.wait_for(job, SOURCE_TIMEOUT)
+        result = await asyncio.wait_for(job, SOURCE_TIMEOUT)
+        metrics.record(name, started, "ok" if result else "Empty")
+        return result
     except Exception as e:
+        metrics.record(name, started, metrics.reason(e))
         logging.info("источник %s не ответил: %s", getattr(fn, "__name__", fn), str(e)[:80])
         return []

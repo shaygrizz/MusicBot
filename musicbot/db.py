@@ -5,7 +5,7 @@ import time
 
 import aiosqlite
 
-from . import paths
+from . import metrics, paths
 
 DB_PATH = str(paths.DB)
 
@@ -91,8 +91,10 @@ def fav_key(artist: str, title: str) -> str:
 
 
 async def init_db() -> None:
+    from . import recordings
+
     async with aiosqlite.connect(DB_PATH) as db:
-        await db.executescript(SCHEMA)
+        await db.executescript(SCHEMA + recordings.SCHEMA)
         for table, column, ddl in MIGRATIONS:
             cur = await db.execute(f"PRAGMA table_info({table})")
             if column not in [row[1] for row in await cur.fetchall()]:
@@ -229,6 +231,9 @@ async def admin_overview(tz_minutes: int | None = None) -> dict:
             "auto": auto,
             "favorites": (await rows("SELECT COUNT(*) FROM favorites"))[0][0],
         }
+        quality = metrics.summary()
+        quality["cached"] = (await rows("SELECT COUNT(DISTINCT file_id) FROM cache WHERE key LIKE 'audio:%'"))[0][0]
+        quality["indexed"] = (await rows("SELECT COUNT(*) FROM recording_index"))[0][0]
         via = {
             "plays": _by_via(await rows("SELECT via, COUNT(*) FROM plays GROUP BY via")),
             "favorites": _by_via(await rows("SELECT via, COUNT(*) FROM favorites GROUP BY via")),
@@ -261,6 +266,7 @@ async def admin_overview(tz_minutes: int | None = None) -> dict:
         )
     return {
         "totals": totals,
+        "quality": quality,
         "via": via,
         "daily": sorted(daily.values(), key=lambda d: d["day"]),
         "users": users,
@@ -463,18 +469,28 @@ async def cached_audio_urls(urls: list[str]) -> set[str]:
 async def invalidate_file(file_id: str, play_id: int | None = None) -> None:
     """Telegram отклонил старый file_id. Отменяем запись этой неудачной отправки."""
     async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute(
+            "DELETE FROM recording_index WHERE 'audio:'||url IN (SELECT key FROM cache WHERE file_id=?)", (file_id,)
+        )
         await db.execute("DELETE FROM cache WHERE file_id=?", (file_id,))
         if play_id is not None:
             await db.execute("DELETE FROM plays WHERE id=? AND source='cache'", (play_id,))
         await db.commit()
 
 
-async def set_cached(key: str, file_id: str, title: str, artist: str, duration: int) -> None:
+async def set_cached(key: str, file_id: str, title: str, artist: str, duration: int, *, recording=None) -> None:
     async with aiosqlite.connect(DB_PATH) as db:
+        if key.startswith("audio:"):
+            await db.execute("DELETE FROM recording_index WHERE url=?", (key[6:],))
         await db.execute(
             "INSERT OR REPLACE INTO cache(key, file_id, title, artist, duration) VALUES (?,?,?,?,?)",
             (key, file_id, title, artist, duration),
         )
+        if recording:
+            await db.execute(
+                "INSERT INTO recording_index(url,label,artist_key,title_key,duration,isrc,cover) VALUES(?,?,?,?,?,?,?)",
+                recording,
+            )
         await db.commit()
 
 

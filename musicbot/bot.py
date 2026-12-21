@@ -35,9 +35,11 @@ from . import (
     download,
     favcache,
     favorites,
+    metrics,
     paths,
     playlist_bot,
     recognize,
+    recordings,
     restore,
     search,
     texts,
@@ -496,6 +498,7 @@ async def on_media(m: Message, bot: Bot):
     src = workdir / "input"
     rec = None
     failed = False
+    started = time.monotonic()
     try:
         try:
             await bot.download(media, destination=src)
@@ -507,6 +510,7 @@ async def on_media(m: Message, bot: Bot):
             hint = await asyncio.to_thread(audio_tags.hint, media, src)
     finally:
         shutil.rmtree(workdir, ignore_errors=True)
+    metrics.record("Recognition", started, "ok" if rec else "Error" if failed else "No match")
     if rec:
         await show_match(status, rec)
     elif hint:
@@ -693,13 +697,19 @@ async def run_link_music(m: Message, url: str):
 
 async def run_search(m: Message, text: str, wait=None, *, from_tags=False):
     wait = wait or await m.answer(texts.say("searching"))
+    started = time.monotonic()
     try:
-        outcome = await search.search(text)
-    except Exception:
+        outcome = await recordings.quick(text) or await search.search(text)
+        if not outcome.results:
+            await wait.edit_text(texts.say("deep_searching"))
+            outcome = await search.search(text, deep=True)
+    except Exception as exc:
+        metrics.record("Search", started, metrics.reason(exc), "" if from_tags else text)
         logging.exception("search failed")
         await wait.edit_text(texts.say("search_error"))
         return
     results = outcome.results
+    metrics.record("Search", started, "ok" if results else "Empty", "" if from_tags else text)
     deep_key = await db.save_button("deep", outcome.query or text)
     if not results:
         deep_kb = await results_keyboard([], deep_key)
@@ -760,9 +770,12 @@ async def on_deep(cb: CallbackQuery):
         return
     await cb.answer()
     await cb.message.edit_text(texts.say("deep_searching"))
+    started = time.monotonic()
     try:
         outcome = await search.search(query, deep=True)
-    except Exception:
+        metrics.record("Deep search", started, "ok" if outcome.results else "Empty")
+    except Exception as exc:
+        metrics.record("Deep search", started, metrics.reason(exc))
         logging.exception("deep search failed")
         await cb.message.edit_text(texts.say("search_error"))
         return
@@ -809,6 +822,10 @@ async def on_favorite(cb: CallbackQuery):
         pass  # сообщение могло быть удалено или кнопка не изменилась
 
 
+# First upload publishes the Telegram file ID before concurrent callers check the cache.
+_uploads: dict[str, asyncio.Event] = {}
+
+
 @router.callback_query(F.data.startswith("dl:"))
 async def on_download(cb: CallbackQuery, bot: Bot):
     if not allowed(cb.from_user.id):
@@ -825,7 +842,23 @@ async def on_download(cb: CallbackQuery, bot: Bot):
         url = download.audio_url(url)
     await cb.answer(texts.say("downloading_short"))
     start = time.monotonic()
+    if kind == "audio":
+        pending = _uploads.get(url)
+        if pending:
+            await pending.wait()
+        else:
+            ready = _uploads[url] = asyncio.Event()
+            try:
+                return await _deliver_button(cb, bot, url, meta, kind, start)
+            finally:
+                _uploads.pop(url, None)
+                ready.set()
+    await _deliver_button(cb, bot, url, meta, kind, start)
+
+
+async def _deliver_button(cb, bot, url, meta, kind, start):
     status = None
+    phase = "Lookup"
     cache_key = f"{kind}:{url}"
     uid, chat = cb.from_user.id, cb.message.chat.id
     cover = meta.thumb_url if meta else ""
@@ -834,9 +867,11 @@ async def on_download(cb: CallbackQuery, bot: Bot):
         if cached and meta and meta.duration and cached[3] and abs(cached[3] - meta.duration) > 15:
             cached = None
         if kind == "audio":
+            cached = cached or await recordings.lookup(meta)
             d = None
             if not cached:
                 # Короткая загрузка с диска не требует двух лишних запросов к Telegram.
+                phase = "Download"
                 task = asyncio.create_task(search.fetch_audio(url, meta))
                 try:
                     done, _ = await asyncio.wait([task], timeout=0.7)
@@ -846,9 +881,11 @@ async def on_download(cb: CallbackQuery, bot: Bot):
                         except Exception:
                             logging.info("не удалось отправить индикатор загрузки")
                     d = await task
+                    metrics.record("Download", start)
                 except asyncio.CancelledError:
                     task.add_done_callback(_cleanup_cancelled)
                     raise
+            phase = "Telegram"
             await favorites.deliver_favorite(
                 bot,
                 chat,
@@ -865,8 +902,16 @@ async def on_download(cb: CallbackQuery, bot: Bot):
             if not cached:
                 status = await cb.message.answer(texts.say("downloading"))
             await _deliver_video(bot, chat, uid, url, meta, cached)
+        if kind == "audio":
+            metrics.record("Delivery", start)
+            if cached:
+                metrics.record("Telegram cache", start)
         logging.info("отправка %s: %.2f с, file_id в кэше: %s", kind, time.monotonic() - start, bool(cached))
     except Exception as e:
+        if kind == "audio":
+            metrics.record("Delivery", start, phase + " · " + metrics.reason(e))
+            if phase == "Download":
+                metrics.record("Download", start, metrics.reason(e))
         logging.exception("download failed")
         message = texts.say("too_big" if "50 MB" in str(e) else "dl_fail")
         if status:
