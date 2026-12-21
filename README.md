@@ -106,3 +106,20 @@ A personal project. Some fallback sources are third-party aggregators that are n
 ## License
 
 [MIT](LICENSE)
+
+### Recognition and rare-track checks
+
+A matched recording immediately gets an audio button. The bot looks for a source in the background when prefetch is enabled. The full list of versions remains available on demand. A source may be unavailable even after a correct identification.
+
+The recognition worker processes up to three excerpts within a 24-second budget including queue time. On a first no-match it can try the older fingerprint generator in ShazamIO 0.8.1. Both generators use the same service. Up to two recognition jobs run at once. The last 128 successful audio fingerprints are cached in memory. When recognition fails, a title in the audio tags or a structured filename can trigger a clearly labelled text search. These searches send the artist and title to the configured providers.
+
+Run these from the project root after installation. Offline tests use synthetic search results. The live benchmark contacts external services only when explicitly selected.
+
+```bash
+pytest
+python -m tools.rare_music --list
+python -m tools.rare_music --live
+python -m tools.rare_music --live --deep --case kuunatic
+```
+
+For one case, add `--sample /path/to/clip.ogg` to check recognition or `--fetch` to test an authorized download in a temporary directory. The report separates metadata matches, rank, source, and file checks. Search latency excludes recognition, file transfer and Telegram. It exits with status 1 if any requested case misses. No bot token or paid account is required.

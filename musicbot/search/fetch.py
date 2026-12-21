@@ -58,6 +58,8 @@ def reject_reason(meta: SearchResult, r: SearchResult, loose: bool = False) -> s
     want = norm(title)
     # «Vienna - Live at Nassau Coliseum…» в каталоге и «Vienna (Live at Nassau Coliseum…)» на YouTube — одна запись:
     # третье сравнение не выбрасывает скобки, поэтому версия должна совпасть целиком (Astronomyy Remix ≠ Blackbear Remix)
+    if BAD_VERSION_RE.search(title) and flat(title) not in flat(r.title):
+        return "другое название"
     if want and want not in norm(r.title) and latin(title) not in latin(r.title) and flat(title) not in flat(r.title):
         return "другое название"
     names = artist_names(meta.artist)

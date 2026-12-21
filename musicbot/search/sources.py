@@ -15,6 +15,7 @@ from ..download import (
     small_thumb,
 )
 from ..providers import audius, hitmo
+from .text import catalog_language
 
 # Зависший поиск не занимает потоки для чтения кэша и загрузки выбранного трека.
 _search_pool = ThreadPoolExecutor(20, thread_name_prefix="search")
@@ -53,7 +54,7 @@ def _to_result(e: dict, tag: str) -> SearchResult | None:
 
 
 def search_ytm(q: str, filt: str, tag: str) -> list[SearchResult]:
-    items = get_ytm().search(q, filter=filt, limit=8)
+    items = get_ytm(catalog_language(q)).search(q, filter=filt, limit=8)
     return [r for r in (_to_result(e, tag) for e in items) if r]
 
 

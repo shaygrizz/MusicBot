@@ -10,7 +10,7 @@ from ..textutil import norm
 from .catalogs import deezer
 from .exact import artist_names, core_title, is_clean_canon, main_artist, mark_exact
 from .models import Canon, Outcome
-from .ranking import PRIORITY, same_track
+from .ranking import PRIORITY, artist_ok, same_track
 from .sources import safe_call, search_audius, search_soundcloud, search_ytm, search_ytm_top
 
 VERSION_KINDS = [
@@ -101,12 +101,12 @@ async def versions(
     pool = [r for t in jobs if t in done for r in t.result()]  # порядок: сначала «Top result»
 
     want = norm(title)
-    artist_tokens = [norm(t) for t in re.split(r"[\s,&]+", artist) if len(norm(t)) >= 3]
+    requested = Canon(artist, title, duration)
 
     def relevant(r: SearchResult) -> bool:
         if not want or want not in norm(r.title):
             return False
-        if artist_tokens and not any(t in norm(f"{r.artist} {r.title}") for t in artist_tokens):
+        if not artist_ok(r, requested):
             return False  # песня с таким же названием, но другого исполнителя
         return not r.duration or 45 <= r.duration <= 900
 

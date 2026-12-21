@@ -11,9 +11,9 @@ from .. import db
 from ..download import (
     SearchResult,
 )
-from ..textutil import norm
+from ..textutil import flat, norm
 from .catalogs import canon_relevant, dedupe_canons, deezer, deezer_artist, genius, itunes, yandex
-from .exact import is_clean_canon
+from .exact import is_clean_canon, is_exact
 from .lyrics import KNOWN_RANK, LYRIC_MIN_WORDS, lyric_candidates, respell
 from .models import Canon, Outcome, lazy_url
 from .ranking import artist_ok, merge
@@ -80,7 +80,7 @@ async def _to_db(key: str, out: Outcome) -> None:
 
 
 # меняется, когда меняются правила поиска: старые сохранённые выдачи после выкатки просто перестают находиться
-DB_KEY_VERSION = "v3|"
+DB_KEY_VERSION = "v4|"
 PARTIAL_TTL = 600  # неполная выдача живёт 10 минут и только в памяти: источник мог просто запнуться
 _background: set[asyncio.Task] = set()
 
@@ -156,11 +156,33 @@ async def _search_impl(query: str, limit: int, deep: bool, fast_only: bool = Fal
             slow["lyr2"] = T(safe_call(search_ytm, q + " lyrics", "songs", "ytm"))
     lyric = T(safe_call(lyric_candidates, q)) if len(words) >= LYRIC_MIN_WORDS and not fast_only else None
     # Deezer и проверка «это имя исполнителя?» отвечают первыми — по ним решаем, что делать дальше
-    await asyncio.wait([fast["dz"], fast["art"]], timeout=FAST_DEADLINE)
+    # Долгая проверка исполнителя не должна задерживать однозначное «исполнитель + трек».
+    waiting = set(fast.values())
+    direct_match = False
+    while not (fast["dz"].done() and fast["art"].done()):
+        left = start + FAST_DEADLINE - loop.time()
+        if left <= 0 or finished(fast["art"]):
+            break
+        _, waiting = await asyncio.wait(waiting, timeout=left, return_when=asyncio.FIRST_COMPLETED)
+        if EARLY_EXIT and not deep and not finished(fast["art"]):
+            named_refs = [
+                c
+                for key in ("dz", "it", "ym")
+                for c in finished(fast[key])
+                if norm(c.artist) and norm(c.title) and flat(q) == flat(c.artist + c.title) and is_clean_canon(c)
+            ]
+            if named_refs and any(
+                is_exact(r, c) for key in ("top", "ytm") for r in finished(fast[key]) for c in named_refs
+            ):
+                direct_match = True
+                break
 
     # Deezer или проверка исполнителя не успели: «aurora» могла остаться без списка песен исполнителя
     catalog_missed = not fast["dz"].done() or not fast["art"].done()
     artist_hit = finished(fast["art"]) or None
+    for key in ("dz", "art"):
+        if not fast[key].done():
+            fast[key].cancel()
     if artist_hit:  # «queen» -> только песни Queen, остальные источники не нужны
         for t in list(fast.values()) + list(slow.values()) + ([lyric] if lyric else []):
             if not t.done():
@@ -189,8 +211,8 @@ async def _search_impl(query: str, limit: int, deep: bool, fast_only: bool = Fal
         queries = dict.fromkeys(f"{c.artist} {c.title}".strip() for c in canons_dz[:limit])
         return [query for query in queries if query.casefold() != q.casefold()]
 
-    second_songs = [T(safe_call(search_ytm, query, "songs", "ytm")) for query in followups(3)]
-    second_top = [T(safe_call(search_ytm_top, query)) for query in followups(2)]
+    second_songs = [] if direct_match else [T(safe_call(search_ytm, query, "songs", "ytm")) for query in followups(3)]
+    second_top = [] if direct_match else [T(safe_call(search_ytm_top, query)) for query in followups(2)]
     group = [t for k, t in fast.items() if k not in ("dz", "art")] + second_songs + second_top
 
     def collect() -> tuple[list[SearchResult], list[Canon]]:
@@ -207,8 +229,8 @@ async def _search_impl(query: str, limit: int, deep: bool, fast_only: bool = Fal
     # один зависший источник (например, Яндекс с другого адреса) не должен тормозить весь поиск;
     # а когда точный трек уже найден и есть из чего выбрать, остальных быстрых тоже не ждём
     deadline = max(start + FAST_DEADLINE, loop.time() + 0.3)
-    pending, early = set(group), False
-    while pending and (left := deadline - loop.time()) > 0:
+    pending, early = set(group), direct_match
+    while pending and not early and (left := deadline - loop.time()) > 0:
         _, pending = await asyncio.wait(pending, timeout=left, return_when=asyncio.FIRST_COMPLETED)
         if EARLY_EXIT and not deep and pending and _good_enough(merge(*collect(), q, limit)):
             early = True
@@ -223,7 +245,7 @@ async def _search_impl(query: str, limit: int, deep: bool, fast_only: bool = Fal
     if early:
         late.append("точный трек найден раньше")
 
-    if not deep and slow and EARLY_EXIT and _good_enough(merge(pool, canons, q, limit)):
+    if not deep and slow and EARLY_EXIT and (early or _good_enough(merge(pool, canons, q, limit))):
         # быстрые источники уже нашли точный трек и есть из чего выбрать: медленные (yt-dlp, SoundCloud)
         # добавили бы только хвост выдачи, а ждать их — до SOFT_DEADLINE секунд
         for t in slow.values():
@@ -253,7 +275,7 @@ async def _search_impl(query: str, limit: int, deep: bool, fast_only: bool = Fal
         if len(results) < 3:  # строгий фильтр оставил мало — ослабляем (например, строчка из песни)
             results = merge(pool, canons, q, limit, strict=False)
     # «исполнитель + название» в запросе — это не строчка из песни, поиск по тексту только внесёт шум
-    named = any(norm(c.artist) in norm(q) and norm(c.title) in norm(q) for c in canons_dz)
+    named = any(norm(c.artist) in norm(q) and norm(c.title) in norm(q) for c in canons)
     short_title = bool(canons_dz) and len(words) < 5  # короткий запрос, по названию нашлось: это название, а не текст
     # запрос мог быть строчкой из песни, а не названием: Genius ищет по словам из текста
     if lyric and not named and not short_title:

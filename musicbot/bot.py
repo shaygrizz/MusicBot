@@ -29,6 +29,7 @@ from aiogram.types import (
 )
 
 from . import (
+    audio_tags,
     audiocache,
     db,
     download,
@@ -448,50 +449,70 @@ async def on_favplay(cb: CallbackQuery, bot: Bot):
         await cb.message.answer(texts.say("fav_more", n=len(favs) - next_offset), reply_markup=kb)
 
 
-@router.message(F.voice | F.audio | F.video | F.video_note | F.document.mime_type.startswith("audio/"))
+async def show_match(status, rec: recognize.Recognized, extra_rows=None):
+    """Доступ к аудио сразу. Источник подбирается стандартным загрузчиком, версии — по кнопке."""
+    track = download.SearchResult(
+        id="recognized",
+        title=rec.title,
+        artist=rec.artist,
+        duration=0,
+        url=search.lazy_for(rec.artist, rec.title),
+        thumb_url=rec.cover,
+        source="top",
+    )
+    deep = await db.save_button("deep", f"{rec.artist} {rec.title}".strip())
+    all_key = await remember_all(rec.artist, rec.title, deep, extra_rows)
+    await status.edit_text(
+        texts.say("match_audio", song=html.escape(f"{rec.artist} — {rec.title}" if rec.artist else rec.title)),
+        parse_mode=ParseMode.HTML,
+        reply_markup=await results_keyboard([track], deep, all_key=all_key, extra_rows=extra_rows),
+    )
+    start_prefetch([track])
+
+
+@router.message(
+    F.voice
+    | F.audio
+    | F.video
+    | F.video_note
+    | F.document.mime_type.startswith("audio/")
+    | F.document.file_name.lower().endswith((".ogg", ".opus", ".flac", ".mp3", ".wav", ".m4a", ".aac"))
+)
 async def on_media(m: Message, bot: Bot):
-    """Прислали музыку (голосовое, аудио, видео, кружок): узнаём песню и ищем её версии."""
     if not allowed(m.from_user.id):
         return
     await db.touch_user(m.from_user.id, m.from_user.full_name)
     media = m.voice or m.audio or m.video or m.video_note or m.document
-    if media.file_size and media.file_size > 20 * 1024 * 1024:  # лимит Telegram на скачивание файлов ботом
-        await m.answer(texts.say("input_too_big"))
+    oversized = media.file_size and media.file_size > 20 * 1024 * 1024
+    if oversized:
+        if hint := audio_tags.hint(media, None):
+            await run_search(m, " ".join(hint).strip(), from_tags=True)
+        else:
+            await m.answer(texts.say("input_too_big"))
         return
     status = await m.answer(texts.say("recognizing"))
     workdir = paths.DOWNLOAD_DIR / f"in_{uuid.uuid4().hex[:8]}"
     workdir.mkdir(parents=True, exist_ok=True)
+    src = workdir / "input"
+    rec = None
+    failed = False
     try:
-        src = workdir / "input"
-        await bot.download(media, destination=src)
-        rec = await recognize.recognize(src)
-    except Exception:
-        logging.exception("recognition failed")
-        await status.edit_text(texts.say("recognize_error"))
-        return
+        try:
+            await bot.download(media, destination=src)
+            rec = await recognize.recognize(src)
+        except Exception:
+            failed = True
+            logging.exception("recognition failed")
+        if not rec:
+            hint = await asyncio.to_thread(audio_tags.hint, media, src)
     finally:
         shutil.rmtree(workdir, ignore_errors=True)
-    if not rec:
-        await status.edit_text(texts.say("not_recognized"))
-        return
-    fields = {"artist": html.escape(rec.artist), "title": html.escape(rec.title)}
-    try:
-        outcome = await search.versions(rec.artist, rec.title)
-    except Exception:
-        logging.exception("versions search failed")
-        await status.edit_text(texts.say("search_error"))
-        return
-    if not outcome.results:
-        await status.edit_text(texts.say("versions_none", **fields), parse_mode=ParseMode.HTML)
-        return
-    await status.edit_text(
-        texts.say("recognized", **fields),
-        parse_mode=ParseMode.HTML,
-        reply_markup=await results_keyboard(
-            outcome.results, all_key=await remember_all(rec.artist, rec.title, None, None)
-        ),
-    )
-    start_prefetch(outcome.results)
+    if rec:
+        await show_match(status, rec)
+    elif hint:
+        await run_search(m, " ".join(hint).strip(), status, from_tags=True)
+    else:
+        await status.edit_text(texts.say("recognize_error" if failed else "not_recognized"))
 
 
 @router.message(F.text)
@@ -667,31 +688,11 @@ async def run_link_music(m: Message, url: str):
     if not rec:
         await status.edit_text(texts.say("link_not_recognized"), reply_markup=InlineKeyboardMarkup(inline_keyboard=raw))
         return
-    fields = {"artist": html.escape(rec.artist), "title": html.escape(rec.title)}
-    try:
-        outcome = await search.versions(rec.artist, rec.title)
-    except Exception:
-        logging.exception("versions search failed")
-        outcome = None
-    if not outcome or not outcome.results:
-        await status.edit_text(
-            texts.say("versions_none", **fields),
-            parse_mode=ParseMode.HTML,
-            reply_markup=InlineKeyboardMarkup(inline_keyboard=raw),
-        )
-        return
-    await status.edit_text(
-        texts.say("recognized", **fields),
-        parse_mode=ParseMode.HTML,
-        reply_markup=await results_keyboard(
-            outcome.results, extra_rows=raw, all_key=await remember_all(rec.artist, rec.title, None, raw)
-        ),
-    )
-    start_prefetch(outcome.results)
+    await show_match(status, rec, raw)
 
 
-async def run_search(m: Message, text: str):
-    wait = await m.answer(texts.say("searching"))
+async def run_search(m: Message, text: str, wait=None, *, from_tags=False):
+    wait = wait or await m.answer(texts.say("searching"))
     try:
         outcome = await search.search(text)
     except Exception:
@@ -710,23 +711,11 @@ async def run_search(m: Message, text: str):
     is_artist = outcome.kind == "artist"
     header, parse_mode = (texts.say("artist_found", artist=outcome.artist) if is_artist else texts.say("found")), None
     all_key = None
-    if not is_artist and results[0].verified:
-        # песня найдена: сначала показываем все её версии (оригинал, ремиксы, live, slowed, sped up, каверы…)
+    if not is_artist and (results[0].verified or results[0].exact):
         first = results[0]
-        # Точный трек уже известен. Скачивание идёт, пока собираются ремиксы и другие версии.
-        if first.exact and not first.url.startswith("lazy://"):
-            start_prefetch([first])
-        await wait.edit_text(texts.say("searching_versions"))
-        try:
-            vers = await search.versions(first.artist, first.title)
-        except Exception:
-            logging.exception("versions search failed")
-            vers = None
-        if vers and len(vers.results) >= 2:
-            results = vers.results
-            header = texts.say("versions_found", title=html.escape(first.title), artist=html.escape(first.artist))
-            parse_mode = ParseMode.HTML
-            all_key = await remember_all(first.artist, first.title, deep_key, None)
+        all_key = await remember_all(first.artist, first.title, deep_key, None)
+    if from_tags:
+        header = texts.say("tag_guess", query=text)
     start_prefetch(results)
     await wait.edit_text(
         header,

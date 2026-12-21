@@ -9,12 +9,11 @@ import yt_dlp
 from .models import SearchResult
 from .youtube import youtube_opts
 
-_ytm = None
+_clients = {}
 
 
-def get_ytm():
-    global _ytm
-    if _ytm is None:
+def get_ytm(language: str = "en"):
+    if language not in _clients:
         import requests
         from requests.adapters import HTTPAdapter
         from ytmusicapi import YTMusic
@@ -24,8 +23,8 @@ def get_ytm():
         session.request = partial(session.request, timeout=(4, 8))
         adapter = HTTPAdapter(pool_connections=4, pool_maxsize=32)
         session.mount("https://", adapter)
-        _ytm = YTMusic(requests_session=session)
-    return _ytm
+        _clients[language] = YTMusic(requests_session=session, language=language)
+    return _clients[language]
 
 
 def small_thumb(url: str) -> str:

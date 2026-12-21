@@ -7,10 +7,10 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from difflib import SequenceMatcher
 
-from ..textutil import BAD_VERSION_RE, norm
+from ..textutil import BAD_VERSION_RE, flat, norm
 from .http import get_json
 from .models import Canon
-from .text import STOPWORDS
+from .text import STOPWORDS, catalog_language
 
 
 def deezer(q: str, n: int = 5) -> list[Canon]:
@@ -22,7 +22,8 @@ def deezer(q: str, n: int = 5) -> list[Canon]:
 
 
 def itunes(q: str, n: int = 5) -> list[Canon]:
-    data = get_json(f"https://itunes.apple.com/search?entity=song&limit={n}&term=" + urllib.parse.quote(q))
+    region = {"ja": "&country=JP&lang=ja_jp", "ko": "&country=KR", "zh_TW": "&country=HK"}.get(catalog_language(q), "")
+    data = get_json(f"https://itunes.apple.com/search?entity=song&limit={n}{region}&term=" + urllib.parse.quote(q))
     return [
         Canon(
             x["artistName"],
@@ -228,6 +229,6 @@ def dedupe_canons(parts: list[list[Canon]]) -> list[Canon]:
     out: list[Canon] = []
     for part in parts:
         for c in part:
-            if not any(norm(c.title) == norm(k.title) and norm(c.artist) == norm(k.artist) for k in out):
+            if not any(flat(c.title) == flat(k.title) and norm(c.artist) == norm(k.artist) for k in out):
                 out.append(c)
     return out

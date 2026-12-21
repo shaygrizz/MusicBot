@@ -1,12 +1,13 @@
 """Сверка результатов с каталогом, ранжирование, склейка дублей."""
 
 import re
+from dataclasses import replace
 
 from ..download import (
     SearchResult,
 )
-from ..textutil import BAD_VERSION_RE, norm
-from .exact import exact_refs, mark_exact
+from ..textutil import BAD_VERSION_RE, flat, norm
+from .exact import artist_names, exact_refs, is_clean_canon, mark_exact
 from .models import Canon
 from .text import query_tokens
 
@@ -25,7 +26,13 @@ PRIORITY = {"verified": 0, "top": 1, "ytm": 1, "sc": 2, "ytmv": 3, "yt": 4, "hm"
 def artist_ok(r: SearchResult, c: Canon) -> bool:
     text = norm(f"{r.artist} {r.title}")
     toks = [t for t in re.split(r"[\s,&]+", c.artist.lower()) if len(norm(t)) >= 3]
-    return not toks or any(norm(t) in text for t in toks)
+    if not toks:
+        return (
+            not norm(c.artist)
+            or bool(artist_names(c.artist) & artist_names(r.artist))
+            or bool(re.match(rf"^\s*{re.escape(c.artist)}\s*[-–—:]", r.title, re.I))
+        )
+    return any(norm(t) in text for t in toks)
 
 
 def verify(r: SearchResult, canons: list[Canon]) -> Canon | None:
@@ -34,6 +41,11 @@ def verify(r: SearchResult, canons: list[Canon]) -> Canon | None:
     for c in canons:
         ct = norm(c.title)
         if not ct or ct not in nt or not artist_ok(r, c):
+            continue
+        # Скобки могут содержать название другого микса. Не затираем его метаданными оригинала.
+        if (not is_clean_canon(c) or not is_clean_canon(Canon(r.artist, r.title, r.duration))) and flat(
+            c.title
+        ) != flat(r.title):
             continue
         if r.duration and c.duration:
             if abs(r.duration - c.duration) > (OFFICIAL_DUR if official else STRONG_DUR):
@@ -45,6 +57,12 @@ def verify(r: SearchResult, canons: list[Canon]) -> Canon | None:
 
 
 def rank(r: SearchResult, query: str) -> int:
+    if BAD_VERSION_RE.search(query) and BAD_VERSION_RE.search(r.title):
+        # Если названа конкретная версия, она важнее студийного оригинала.
+        target = flat(query)
+        title = flat(re.sub(r"\s*\((?:feat\.?|ft\.?) .+?\)", "", r.title, flags=re.I))
+        if title and title in target:
+            return -1
     if r.exact:  # точные треки всегда впереди: внутри — по источнику (официальные «песни» YouTube Music первыми)
         return PRIORITY[r.source or "yt"]
     if BAD_VERSION_RE.search(r.title) and not BAD_VERSION_RE.search(query):
@@ -63,7 +81,7 @@ def is_relevant(
         return True
     text = norm(f"{r.artist} {r.title}")
     if not strict:
-        return any(t in text for t in tokens if len(t) >= 3)
+        return any(t in text for t in tokens if len(t) >= 3) or all(t in text for t in tokens)
     hit = sum(1 for t in tokens if t in text)
     need = 1 if len(tokens) == 1 else max(2, -(-len(tokens) * 3 // 5))  # ceil(60%), минимум два слова
     if hit < need:
@@ -78,6 +96,10 @@ def is_relevant(
 def same_track(a: SearchResult, b: SearchResult) -> bool:
     if norm(a.title) != norm(b.title):
         return False
+    if a.artist and b.artist and norm(a.artist) != norm(b.artist):
+        return False
+    if (BAD_VERSION_RE.search(a.title) or BAD_VERSION_RE.search(b.title)) and flat(a.title) != flat(b.title):
+        return False
     if a.duration and b.duration:
         return abs(a.duration - b.duration) <= DEDUP_SECONDS
     return norm(a.artist) == norm(b.artist)  # длительность неизвестна — сравниваем по исполнителю
@@ -86,16 +108,17 @@ def same_track(a: SearchResult, b: SearchResult) -> bool:
 def merge(
     pool: list[SearchResult], canons: list[Canon], query: str, limit: int, strict: bool = True
 ) -> list[SearchResult]:
+    # Предварительная оценка не должна менять данные источников при следующей проверке.
+    pool = [replace(r) for r in pool]
+    refs = exact_refs(canons, query)
     for r in pool:
+        mark_exact(r, refs)
         c = verify(r, canons)
         if c:  # нашли совпадение в каталоге — подставляем чистые название, исполнителя, обложку
             r.verified = True
             r.title, r.artist = c.title, c.artist
             if c.thumb and not r.thumb_url:
                 r.thumb_url = c.thumb
-    refs = exact_refs(canons, query)
-    for r in pool:
-        mark_exact(r, refs)
     tokens = query_tokens(query)
     must, ref_dur = [], 0
     if canons and strict:  # по лучшей записи каталога понимаем, какие слова — название, и сколько оно длится
