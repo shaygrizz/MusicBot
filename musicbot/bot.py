@@ -79,49 +79,35 @@ class LangMiddleware(BaseMiddleware):
 
 # Готовые треки остаются в общем кэше. Отдельные копии на десять минут не нужны.
 _prefetching: dict[str, asyncio.Task] = {}
-_warming: dict[str, asyncio.Task] = {}
 PREFETCH_TOP = 2
-WARM_LIMIT = 4
 
 
-async def _prefetch(r: download.SearchResult, full: bool) -> None:
+async def _prefetch(r: download.SearchResult) -> None:
     try:
-        if await asyncio.to_thread(audiocache.path_for, r.url):
-            return
-        if full:
+        if not await asyncio.to_thread(audiocache.path_for, r.url):
             d = await search.fetch_audio(r.url, r)
             d.cleanup()
-        elif r.url.startswith("lazy://"):
-            cands = await search.resolve(r)
-            if cands:
-                await download.warm(cands[0].url)
-        else:
-            await download.warm(r.url)
     except Exception as exc:
         logging.info("предзагрузка не удалась: %s", str(exc)[:120])
 
 
 async def _schedule_prefetch(results: list[download.SearchResult]) -> None:
+    # Search alone should never launch a batch of player requests. Only prefetch the first
+    # directly playable result from another source. User selections still share in-flight work.
+    if not results or len(_prefetching) >= PREFETCH_TOP:
+        return
+    r = results[0]
+    if r.url.startswith("lazy://") or "youtube.com" in r.url or "youtu.be" in r.url:
+        return
     try:
-        cached = await db.cached_audio_urls([r.url for r in results])
+        cached = await db.cached_audio_urls([r.url])
     except Exception:
         logging.exception("не удалось проверить кэш перед предзагрузкой")
         return
-    blocked = download.youtube_block_left()
-    for r in results:
-        if r.url in cached or r.url in _prefetching or r.url in _warming:
-            continue
-        lazy = r.url.startswith("lazy://")
-        yt = "youtube.com" in r.url or "youtu.be" in r.url
-        if blocked and (lazy or yt):
-            continue
-        full = len(_prefetching) < PREFETCH_TOP
-        if not full and (not (lazy or yt) or len(_warming) >= WARM_LIMIT):
-            continue
-        pool = _prefetching if full else _warming
-        task = asyncio.create_task(_prefetch(r, full))
-        pool[r.url] = task
-        task.add_done_callback(lambda _, p=pool, url=r.url: p.pop(url, None))
+    if r.url in cached or r.url in _prefetching or len(_prefetching) >= PREFETCH_TOP:
+        return
+    task = _prefetching[r.url] = asyncio.create_task(_prefetch(r))
+    task.add_done_callback(lambda _: _prefetching.pop(r.url, None))
 
 
 async def warm_recent_clip():
@@ -141,7 +127,7 @@ def start_prefetch(results: list[download.SearchResult]) -> None:
     if results and audiocache.MAX_BYTES > 0:
         clip = clips.alternative(results[0], results[0].url)
         if clip:
-            results = [clip.track(), *results]
+            results = [clip.track()]
         favcache.spawn(_schedule_prefetch(results[:8]))
 
 
@@ -734,8 +720,9 @@ async def run_search(m: Message, text: str, wait=None, *, from_tags=False):
         await wait.edit_text(texts.say("search_error"))
         return
     results = outcome.results
-    if not results and (clip := clips.for_query(text)):
-        results = [clip.track()]
+    clip = clips.for_query(text)
+    if clip and not any(clips.alternative(r, r.url) == clip or r.url == clip.page for r in results):
+        results = [clip.track(), *results]
     metrics.record("Search", started, "ok" if results else "Empty", "" if from_tags else text)
     deep_key = await db.save_button("deep", outcome.query or text)
     if not results:
@@ -962,8 +949,15 @@ async def _deliver_button(cb, bot, url, meta, kind, start):
                 keyboard = InlineKeyboardMarkup(
                     inline_keyboard=[[InlineKeyboardButton(text=texts.say("clip_open"), url=url)]]
                 )
-            elif metrics.reason(e) == "YouTube unavailable":
+            elif metrics.reason(e) == "YouTube unavailable" or (
+                download.youtube_block_left()
+                and ("youtube.com" in url or "youtu.be" in url or url.startswith("lazy://"))
+            ):
                 message = texts.say("dl_source_unavailable")
+                if webapp.YT_WATCH_RE.fullmatch(url):
+                    keyboard = InlineKeyboardMarkup(
+                        inline_keyboard=[[InlineKeyboardButton(text=texts.say("yt_open"), url=url)]]
+                    )
         if status:
             await status.edit_text(message, reply_markup=keyboard)
         else:

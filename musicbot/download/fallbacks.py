@@ -10,11 +10,12 @@ from pathlib import Path
 
 import yt_dlp
 
+from .. import net
 from ..textutil import BAD_VERSION_RE
 from .media import MAX_LEADING_SILENCE, leading_silence, probe_duration
 from .models import SearchResult
 from .urls import YT_ID_RE
-from .youtube import ytdlp_run
+from .youtube import youtube_block_left, ytdlp_run
 from .ytmusic import get_ytm
 
 
@@ -170,7 +171,16 @@ def _youtube_song(url: str) -> SearchResult | None:
     if not match:
         return None
     try:
-        details = get_ytm().get_song(match.group(1)).get("videoDetails", {})
+        if youtube_block_left():
+            # Public embed metadata only. Never call the player to identify a blocked link.
+            data = net.get_json(
+                "https://www.youtube.com/oembed?format=json&url=https%3A%2F%2Fwww.youtube.com%2Fwatch%3Fv%3D"
+                + match.group(1),
+                timeout=4,
+            )
+            details = {"title": data.get("title", ""), "author": data.get("author_name", "")}
+        else:
+            details = get_ytm().get_song(match.group(1)).get("videoDetails", {})
         title = details.get("title", "").strip()
         artist = details.get("author", "").removesuffix(" - Topic").strip()
         title = re.sub(r"(?i)\s*[\[(]official (?:music )?(?:video|audio)[\])]\s*$", "", title)

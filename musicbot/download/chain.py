@@ -22,11 +22,11 @@ from .youtube import (
     BLOCKED_MESSAGE,
     TOO_BIG,
     YT_PROXY,
-    block_youtube,
     cookies_usable,
     fast_audio,
     is_bot_block,
     is_unavailable,
+    note_refusal,
     youtube_block_left,
     ytdlp_run,
 )
@@ -42,10 +42,10 @@ def _clean_artist(info: dict) -> str:
 TITLE_DURATION_GUARD = 20  # секунд: запасной источник ищет по названию и мог отдать другую запись или отрывок
 
 
-def _strategies(url: str, kind: str, meta: SearchResult | None, fallbacks: bool = True, ignore_block: bool = False):
+def _strategies(url: str, kind: str, meta: SearchResult | None, fallbacks: bool = True):
     """Способы скачивания по порядку: (имя, функция, ходит_ли_в_YouTube).
     fallbacks=False — без запасных по названию (их запускают отдельно, один раз: url="title://").
-    ignore_block=True — пробуем YouTube, даже если недавно он нас блокировал (последний шанс)."""
+    """
     if url == "title://":
         yield from title_fallbacks(url, kind, meta)
         return
@@ -62,7 +62,7 @@ def _strategies(url: str, kind: str, meta: SearchResult | None, fallbacks: bool 
         yield "hitmo", (lambda wd: hitmo_download(url, kind, wd)), False
         return
     is_yt = "youtube.com" in url or "youtu.be" in url
-    if is_yt and (ignore_block or not youtube_block_left()):
+    if is_yt and not youtube_block_left():
         if kind == "audio" and not youtube_block_left():
             yield "parallel", (lambda wd: fast_audio(url, wd)), True
         yield "yt-dlp", (lambda wd: ytdlp_run(url, kind, wd, meta)), True
@@ -148,20 +148,18 @@ def _by_title(strategies, kind, meta, thumb_bytes):
     raise RuntimeError("Все способы скачивания не сработали: " + " | ".join(errors))
 
 
-def _download_sync(
-    url: str, kind: str, meta: SearchResult | None = None, fallbacks: bool = True, ignore_block: bool = False
-) -> Downloaded:
+def _download_sync(url: str, kind: str, meta: SearchResult | None = None, fallbacks: bool = True) -> Downloaded:
     url = resolve_short(url)
     errors: list[str] = []
     skip_youtube = False
-    blocked_before = not ignore_block and youtube_block_left() > 0  # блокировка уже была до этой загрузки
+    blocked_before = youtube_block_left() > 0  # блокировка уже была до этой загрузки
     # обложка качается одновременно со звуком, а не после него (экономит до секунды)
     thumb_bytes = _thumb_pool.submit(fetch_thumb_bytes, meta.thumb_url) if meta and meta.thumb_url else None
-    strategies = _strategies(url, kind, meta, fallbacks, ignore_block)
+    strategies = _strategies(url, kind, meta, fallbacks)
     if url == "title://":
         return _by_title(strategies, kind, meta, thumb_bytes)
     for name, run, uses_yt in strategies:
-        if uses_yt and skip_youtube:
+        if uses_yt and (skip_youtube or youtube_block_left()):
             continue
         started = time.monotonic()
         try:
@@ -176,17 +174,11 @@ def _download_sync(
             if uses_yt and is_bot_block(str(e)):
                 # остальные клиенты YouTube получат ту же блокировку — идём сразу дальше
                 skip_youtube = True
-                block_youtube()
+                note_refusal(str(e))
             elif uses_yt and is_unavailable(str(e)):
                 skip_youtube = True  # именно этот ролик закрыт; YouTube в целом нас не блокирует
-    if blocked_before and ("youtube.com" in url or "youtu.be" in url):
-        # из-за блокировки YouTube не пробовался вообще (видео, ссылка без названия): блокировка могла уже пройти,
-        # поэтому один последний раз идём в него в обход флага
-        errors.append(BLOCKED_MESSAGE)
-        try:
-            return _download_sync(url, kind, meta, False, True)
-        except Exception as e:
-            errors.append(f"последняя попытка: {str(e)[:160]}")
+    if (blocked_before or youtube_block_left()) and ("youtube.com" in url or "youtu.be" in url):
+        errors.insert(0, BLOCKED_MESSAGE)
     raise RuntimeError("Все способы скачивания не сработали: " + " | ".join(errors))
 
 
@@ -235,10 +227,8 @@ def _finish(
     )
 
 
-async def download(
-    url: str, kind: str, meta: SearchResult | None = None, fallbacks: bool = True, ignore_block: bool = False
-) -> Downloaded:
-    return await asyncio.to_thread(_download_sync, url, kind, meta, fallbacks, ignore_block)
+async def download(url: str, kind: str, meta: SearchResult | None = None, fallbacks: bool = True) -> Downloaded:
+    return await asyncio.to_thread(_download_sync, url, kind, meta, fallbacks)
 
 
 def init() -> None:

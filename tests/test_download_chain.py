@@ -11,6 +11,7 @@ YT = "https://www.youtube.com/watch?v=abcdefghijk"
 def isolated(monkeypatch, tmp_path):
     monkeypatch.setattr(chain, "DOWNLOAD_DIR", tmp_path)
     monkeypatch.setattr(youtube, "_blocked_until", 0.0)
+    monkeypatch.setattr(youtube, "_failures", 0)
     monkeypatch.setattr(youtube, "YT_PROXY", "")
 
 
@@ -23,7 +24,7 @@ def failing(message, calls, name):
 
 
 def use_strategies(monkeypatch, items):
-    monkeypatch.setattr(chain, "_strategies", lambda url, kind, meta, fallbacks=True, ignore_block=False: iter(items))
+    monkeypatch.setattr(chain, "_strategies", lambda url, kind, meta, fallbacks=True: iter(items))
 
 
 def test_single_403_does_not_disable_youtube(monkeypatch):
@@ -87,11 +88,9 @@ def test_blocked_youtube_goes_straight_to_fallbacks(monkeypatch, result):
     assert names[0] == "hitmo"
 
 
-def test_blocked_retry_skips_fast_audio(monkeypatch):
+def test_blocked_link_without_fallback_uses_no_player(monkeypatch):
     monkeypatch.setattr(youtube, "_blocked_until", time.time() + 60)
-    names = [name for name, _, _ in chain._strategies(YT, "audio", None, False, True)]
-    assert names[0] == "yt-dlp"
-    assert "parallel" not in names
+    assert list(chain._strategies(YT, "audio", None, False)) == []
 
 
 def test_audius_title_fallback(monkeypatch, result, tmp_path):
@@ -282,20 +281,11 @@ def test_proxy_goes_to_ytdlp_and_replaces_source_address(monkeypatch, tmp_path):
     assert opts["proxy"] == "http://127.0.0.1:3128" and "source_address" not in opts
 
 
-def test_blocked_video_download_gets_one_last_attempt(monkeypatch):
-    """Видео (и ссылка без названия) запасных источников не имеют: при блокировке они раньше падали, не пробуя YouTube."""
+def test_blocked_video_download_respects_pause(monkeypatch):
     monkeypatch.setattr(youtube, "_blocked_until", time.time() + 60)
-    seen = []
-
-    def strategies(url, kind, meta, fallbacks=True, ignore_block=False):
-        seen.append(ignore_block)
-        if ignore_block:
-            yield "yt-dlp", lambda wd: (_ for _ in ()).throw(RuntimeError("still blocked")), True
-
-    monkeypatch.setattr(chain, "_strategies", strategies)
-    with pytest.raises(RuntimeError, match="последняя попытка"):
+    monkeypatch.setattr(chain, "ytdlp_run", lambda *a, **k: pytest.fail("player call during pause"))
+    with pytest.raises(RuntimeError, match="временно пропущен"):
         chain._download_sync(YT, "video")
-    assert seen == [False, True]
 
 
 def test_bad_cookies_get_a_retry_without_them_before_other_clients(monkeypatch):

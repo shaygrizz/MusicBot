@@ -19,7 +19,7 @@ def reason(error):
     if isinstance(error, TimeoutError):
         return "Timeout"
     message = str(error).lower()
-    if "not a bot" in message or "блокировк" in message:
+    if "not a bot" in message or "блокировк" in message or "youtube временно пропущен" in message:
         return "YouTube unavailable"
     if code := re.search(r"\b(403|429|451|502|503|504)\b", message):
         return f"HTTP {code[1]}"

@@ -6,14 +6,15 @@ import logging
 import os
 
 from .. import charts
-from ..download import get_ytm
+from ..download import get_ytm, youtube_block_left
 from .http import get_json
 
-WARM_INTERVAL = float(os.getenv("WARM_INTERVAL", "45"))  # 0 — только один прогрев при запуске
+WARM_INTERVAL = float(os.getenv("WARM_INTERVAL", "0"))  # 0 — только один прогрев при запуске
 
 
 def _ping(catalogs: bool) -> None:
-    get_ytm().get_search_suggestions("a")
+    if WARM_INTERVAL > 0 and not youtube_block_left():
+        get_ytm().get_search_suggestions("a")
     if catalogs:
         get_json("https://api.deezer.com/search?limit=1&q=a", timeout=5)
         get_json("https://itunes.apple.com/search?entity=song&limit=1&term=a", timeout=5)

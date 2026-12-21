@@ -79,7 +79,7 @@ async def prepare_track(user_id: int, item: dict) -> dict:
             # YouTube закрыл IP на пару минут («not a bot»), и песня не скачалась только поэтому: ждём, пока
             # блокировка пройдёт, и пробуем ещё раз. Песня остаётся на своём месте в чате, а не уходит в конец
             wait = download.youtube_block_left()
-            if not wait:
+            if not wait or wait + 2 > BLOCK_WAIT_MAX:
                 raise
             logging.info("YouTube временно закрыт: ждём %.0f с и пробуем %s - %s ещё раз (%s)", wait, meta.artist,
                          meta.title, str(e)[:80])  # fmt: skip

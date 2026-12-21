@@ -16,6 +16,7 @@ from ..download import (
     probe_duration,
     youtube_block_left,
 )
+from ..download.youtube import BLOCKED_MESSAGE
 from ..paths import DOWNLOAD_DIR
 from ..providers import clips
 from ..textutil import BAD_VERSION_RE, core_title, flat, is_mix_cut, latin, norm, same_artist
@@ -105,13 +106,11 @@ async def resolve(
     blocked = bool(youtube_block_left())
 
     def usable(r: SearchResult) -> bool:
-        return r.url not in exclude and not is_lazy(r.url)
+        return r.url not in exclude and not is_lazy(r.url) and not (blocked and is_youtube(r.url))
 
     def strict() -> list[SearchResult]:
         good = [r for r in pool.values() if reject_reason(meta, r) is None]
         good.sort(key=lambda r: abs(r.duration - meta.duration) if (meta.duration and r.duration) else 999)
-        if blocked:
-            good.sort(key=lambda r: is_youtube(r.url))
         return good[:limit]
 
     partial: list[str] = []  # запросы, на которые YouTube Music не успел ответить (выдача неполная)
@@ -273,14 +272,11 @@ async def _fetch_audio(url: str, meta: SearchResult | None) -> "Downloaded":
             )
         )
     first_round = True
-    youtube_skipped = False
     while True:
         for cand in candidates:
             tried.add(cand.url)
             if is_youtube(cand.url) and youtube_block_left():
-                # YouTube закрыл IP: ссылка с него сейчас не скачается, не тратим на неё время — идём к запасным источникам
-                youtube_skipped = True
-                last = RuntimeError("YouTube временно пропущен (недавняя блокировка IP)")
+                last = RuntimeError(BLOCKED_MESSAGE)
                 continue
             try:
                 d = await download(cand.url, "audio", cand if cand.url != url else meta, fallbacks=False)
@@ -323,18 +319,19 @@ async def _fetch_audio(url: str, meta: SearchResult | None) -> "Downloaded":
         return d
     except Exception as e:
         fallback_error = e
-    # У каталожной записи нет собственной ссылки. Сохраняем и найденные прямые
-    # ссылки других площадок, даже если их поиск по названию уже ничего не дал.
-    final: list[str] = [url] if youtube_skipped and not is_lazy(url) else []
-    if not final and is_lazy(url) and youtube_block_left():
+    # Direct third-party links may still work. Never override the YouTube pause.
+    final = []
+    if youtube_block_left() and (is_lazy(url) or is_youtube(url)):
+        if last is None:
+            last = RuntimeError(BLOCKED_MESSAGE)
         try:
-            matches = await resolve(meta, tried, 2)
-            final = sorted((c.url for c in matches), key=is_youtube)
+            matches = await resolve(meta, tried, 3)
+            final = [c.url for c in matches if not is_youtube(c.url) and c.url not in tried and not c.loose]
         except Exception as e:
-            logging.info("последняя попытка: версии не найдены: %s", str(e)[:100])
+            logging.info("другие площадки недоступны: %s", str(e)[:100])
     for link in final[:2]:
         try:
-            d = await download(link, "audio", meta, fallbacks=False, ignore_block=is_youtube(link))
+            d = await download(link, "audio", meta, fallbacks=False)
             if not await _wrong_length(d, meta):
                 d.title, d.artist = meta.title, meta.artist or d.artist
                 d.origin = link

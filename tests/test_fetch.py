@@ -69,7 +69,7 @@ async def test_blocked_youtube_goes_to_fallbacks_without_searching_more_youtube_
     meta = result("Song", "Artist", 200)
     asked = []
 
-    async def fake_download(url, kind, meta=None, fallbacks=True, ignore_block=False):
+    async def fake_download(url, kind, meta=None, fallbacks=True):
         asked.append(url)
         return downloaded(tmp_path)
 
@@ -84,27 +84,30 @@ async def test_blocked_youtube_goes_to_fallbacks_without_searching_more_youtube_
     assert asked == ["title://"]
 
 
-async def test_blocked_youtube_gets_a_last_chance_after_the_fallbacks_fail(monkeypatch, result, tmp_path):
+@pytest.mark.parametrize("url", [YT, "lazy://Artist/Song"])
+async def test_blocked_player_is_never_retried_after_backup_failure(monkeypatch, result, url):
     meta = result("Song", "Artist", 200)
     asked = []
 
-    async def fake_download(url, kind, meta=None, fallbacks=True, ignore_block=False):
-        asked.append((url, ignore_block))
-        if url == "title://":
-            raise RuntimeError("SoundCloud: нет подходящей версии")
-        return downloaded(tmp_path)
+    async def fake_download(url, kind, meta=None, fallbacks=True):
+        asked.append(url)
+        raise RuntimeError("no title match")
+
+    async def one_version(meta, tried, limit):
+        return [result("Song", "Artist", 200, url=YT)]
 
     monkeypatch.setattr(fetch, "youtube_block_left", lambda: 60.0)
     monkeypatch.setattr(fetch, "download", fake_download)
-    monkeypatch.setattr(fetch, "probe_duration", lambda path: 200)
-    await fetch.fetch_audio(YT, meta)
-    assert asked == [("title://", False), (YT, True)]
+    monkeypatch.setattr(fetch, "resolve", one_version)
+    with pytest.raises(RuntimeError, match="временно пропущен"):
+        await fetch.fetch_audio(url, meta)
+    assert asked == ["title://"]
 
 
 async def test_error_names_both_youtube_and_fallback_reasons(monkeypatch, result):
     meta = result("Song", "Artist", 200)
 
-    async def fake_download(url, kind, meta=None, fallbacks=True, ignore_block=False):
+    async def fake_download(url, kind, meta=None, fallbacks=True):
         raise RuntimeError(
             "hitmo: нет подходящей версии" if url == "title://" else "Sign in to confirm you’re not a bot"
         )
@@ -120,29 +123,8 @@ async def test_error_names_both_youtube_and_fallback_reasons(monkeypatch, result
     assert "not a bot" in str(err.value) and "hitmo" in str(err.value)
 
 
-async def test_catalog_song_gets_a_youtube_last_chance_when_the_fallbacks_fail(monkeypatch, result, tmp_path):
-    """У песни из каталога (избранное, плейлист, страница исполнителя) ссылки на YouTube ещё нет: ищем её в последний момент."""
-    meta = result("Song", "Artist", 200)
-    asked = []
-
-    async def fake_download(url, kind, meta=None, fallbacks=True, ignore_block=False):
-        asked.append((url, ignore_block))
-        if url == "title://":
-            raise RuntimeError("hitmo: нет подходящей версии")
-        return downloaded(tmp_path)
-
-    async def one_version(meta, tried, limit):
-        return [result("Song", "Artist", 200, url=YT)]
-
-    monkeypatch.setattr(fetch, "youtube_block_left", lambda: 60.0)
-    monkeypatch.setattr(fetch, "download", fake_download)
-    monkeypatch.setattr(fetch, "resolve", one_version)
-    monkeypatch.setattr(fetch, "probe_duration", lambda path: 200)
-    await fetch.fetch_audio("lazy://Artist/Song", meta)
-    assert asked == [("title://", False), (YT, True)]
-
-
-async def test_silly_catalog_keeps_non_youtube_source_after_title_search_fails(monkeypatch, result, tmp_path):
+@pytest.mark.parametrize("original", [YT, "lazy://Silly/Ich"])
+async def test_silly_catalog_keeps_non_youtube_source_after_title_search_fails(monkeypatch, result, tmp_path, original):
     meta = result("Ich sag nicht ja", "Silly", 244)
     backup = "https://soundcloud.com/example/track"
     calls = []
@@ -153,18 +135,17 @@ async def test_silly_catalog_keeps_non_youtube_source_after_title_search_fails(m
             result(meta.title, meta.artist, 244, source="sc", url=backup),
         ]
 
-    async def download(url, kind, meta=None, fallbacks=True, ignore_block=False):
+    async def download(url, kind, meta=None, fallbacks=True):
         calls.append(url)
         if url == "title://":
             raise RuntimeError("hitmo: 403 | dydki: 451 | soundcloud: no title match")
-        assert not ignore_block
         return downloaded(tmp_path, 244)
 
     monkeypatch.setattr(fetch, "youtube_block_left", lambda: 60)
     monkeypatch.setattr(fetch, "resolve", direct)
     monkeypatch.setattr(fetch, "download", download)
     monkeypatch.setattr(fetch, "probe_duration", lambda path: 244)
-    audio = await fetch.fetch_audio("lazy://Silly/Ich", meta)
+    audio = await fetch.fetch_audio(original, meta)
     assert audio.origin == backup
     assert calls == ["title://", backup]
 
