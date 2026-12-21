@@ -135,3 +135,75 @@ async def test_short_clip_retries_only_on_true_miss(monkeypatch, tmp_path):
     assert calls == [0]
     assert await r.recognize(tmp_path / "input") == r.Recognized("Song", "Artist")
     assert calls == pytest.approx([0, 0, 7.55])
+
+
+@pytest.mark.parametrize("target", [49000, 40091, None])
+async def test_speed_correction_after_regular_misses(monkeypatch, tmp_path, target):
+    async def duration(src):
+        return 15
+
+    async def sample(src, start):
+        return b"\x01\x00" * 100
+
+    rates = []
+
+    async def ask(path, primary):
+        with wave.open(str(path)) as wav:
+            rate = wav.getframerate()
+        rates.append(rate)
+        if rate == target:
+            return r.Recognized("Song", "Artist")
+
+    monkeypatch.setattr(r, "_duration", duration)
+    monkeypatch.setattr(r, "_sample", sample)
+    monkeypatch.setattr(r, "_ask_shazam", ask)
+    song = await r.recognize(tmp_path / "input")
+    assert rates[:2] == [44100, 44100]
+    assert set(rates[2:]) == {49000, 40091}
+    assert not r._pending
+    if target:
+        assert song == r.Recognized("Song", "Artist")
+        assert await r.recognize(tmp_path / "input") == song
+        assert len(rates) == 4
+    else:
+        assert song is None
+
+
+async def test_duplicate_waiter_survives_cancellation(monkeypatch):
+    calls = []
+    release = asyncio.Event()
+    entered = asyncio.Event()
+
+    async def ask(path, primary):
+        calls.append(path)
+        entered.set()
+        await release.wait()
+        assert path.exists()
+        return r.Recognized("Song", "Artist")
+
+    monkeypatch.setattr(r, "_ask_shazam", ask)
+    first = asyncio.create_task(r._match(b"\x01\x00", 44100))
+    await entered.wait()
+    second = asyncio.create_task(r._match(b"\x01\x00", 44100))
+    await asyncio.sleep(0)
+    first.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await first
+    release.set()
+    assert await second == r.Recognized("Song", "Artist")
+    assert len(calls) == 1
+    assert not calls[0].exists()
+    assert not r._pending
+
+
+async def test_failed_correction_does_not_cancel_other_match(monkeypatch):
+    async def ask(path, primary):
+        with wave.open(str(path)) as wav:
+            if wav.getframerate() == 49000:
+                raise r._Unavailable("TimeoutError")
+        await asyncio.sleep(0.01)
+        return r.Recognized("Song", "Artist")
+
+    monkeypatch.setattr(r, "_ask_shazam", ask)
+    assert await r._correct_speed(b"\x01\x00") == r.Recognized("Song", "Artist")
+    assert not r._pending

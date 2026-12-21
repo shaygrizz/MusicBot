@@ -10,8 +10,9 @@ from pathlib import Path
 
 import yt_dlp
 
-from .. import ffmpeg
+from .. import ffmpeg, metrics
 from ..paths import DOWNLOAD_DIR
+from ..providers import archive
 from .fallbacks import audius_download, hitmo_download, tikwm, title_fallbacks
 from .media import MAX_LEADING_SILENCE, fetch_thumb, fetch_thumb_bytes, leading_silence, probe_duration, to_mp3
 from .models import MAX_SIZE, Downloaded, SearchResult
@@ -47,6 +48,9 @@ def _strategies(url: str, kind: str, meta: SearchResult | None, fallbacks: bool 
     ignore_block=True — пробуем YouTube, даже если недавно он нас блокировал (последний шанс)."""
     if url == "title://":
         yield from title_fallbacks(url, kind, meta)
+        return
+    if url.startswith("ia://"):
+        yield "archive", (lambda wd: archive.download(url, kind, wd)), False
         return
     if url.startswith("audius://"):
         yield "audius", (lambda wd: audius_download(url, kind, wd)), False
@@ -108,26 +112,30 @@ def _by_title(strategies, kind, meta, thumb_bytes):
     """Если первый сервис отвечает долго, даём шанс второму. Учитываем только проверенные файлы."""
     pending = {}
     errors = []
-    queue = list(strategies)
+    queue = [entry for entry in strategies if not metrics.cooldown("Backup · " + entry[0])]
+    if not queue:
+        raise RuntimeError("Резервные источники временно недоступны")
     started = time.monotonic()
     try:
         while queue or pending:
             if queue and len(pending) < 2:
                 name, run, _ = queue.pop(0)
                 job = _fallback_pool.submit(_attempt, run, kind, meta, thumb_bytes, True)
-                pending[job] = name
+                pending[job] = (name, time.monotonic())
             delay = FALLBACK_DELAY if queue and len(pending) < 2 else None
             done, _ = wait(pending, timeout=delay, return_when=FIRST_COMPLETED)
             for job in list(pending):
                 if job not in done:
                     continue
-                name = pending.pop(job)
+                name, sent = pending.pop(job)
                 try:
                     result = job.result()
                 except Exception as exc:
+                    metrics.record("Backup · " + name, sent, metrics.reason(exc))
                     errors.append(f"{name}: {str(exc)[:120]}")
                     logging.info("резерв %s: %s", name, str(exc)[:120])
                     continue
+                metrics.record("Backup · " + name, sent)
                 logging.info("скачано способом %s за %.2f с", name, time.monotonic() - started)
                 return result
     finally:

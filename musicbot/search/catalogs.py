@@ -16,7 +16,13 @@ from .text import STOPWORDS, catalog_language
 def deezer(q: str, n: int = 5) -> list[Canon]:
     data = get_json(f"https://api.deezer.com/search?limit={n}&q=" + urllib.parse.quote(q))
     return [
-        Canon(x["artist"]["name"], x["title"], int(x.get("duration") or 0), (x.get("album") or {}).get("cover_big", ""))
+        Canon(
+            x["artist"]["name"],
+            x["title"],
+            int(x.get("duration") or 0),
+            (x.get("album") or {}).get("cover_big", ""),
+            isrc=x.get("isrc") or "",
+        )
         for x in data.get("data", [])
     ]
 
@@ -206,6 +212,29 @@ def yandex(q: str, n: int = 5) -> list[Canon]:
     return [c for c in out if c.artist and c.title]
 
 
+def _one_edit(a: str, b: str) -> bool:
+    """One insertion, deletion or substitution, only with the other field matched."""
+    if len(a) > len(b):
+        a, b = b, a
+    if len(b) < 4 or len(b) - len(a) > 1:
+        return False
+    i = next((i for i, (x, y) in enumerate(zip(a, b)) if x != y), len(a))
+    return a[i + int(len(a) == len(b)) :] == b[i + 1 :]
+
+
+def _near_pair(c: Canon, tokens: list[str]) -> bool:
+    from .text import query_tokens
+
+    artist, title = query_tokens(c.artist), query_tokens(c.title)
+    if not artist or not title or len(tokens) != len(artist) + len(title):
+        return False
+    for target in (artist + title, title + artist):
+        different = [(a, b) for a, b in zip(tokens, target) if a != b]
+        if len(different) == 1 and _one_edit(*different[0]):
+            return True
+    return False
+
+
 def canon_relevant(c: Canon, tokens: list[str]) -> bool:
     """Запись каталога годится, если слова запроса, не вошедшие в имя исполнителя, есть в названии.
     Так «tame impala loser» не тянет за собой другие песни Tame Impala."""
@@ -222,7 +251,7 @@ def canon_relevant(c: Canon, tokens: list[str]) -> bool:
         return t in title_n or (len(t) >= 4 and any(SequenceMatcher(None, t, w).ratio() >= 0.8 for w in words if w))
 
     hit = sum(1 for t in meaningful if in_title(t))
-    return hit / len(meaningful) >= 0.7
+    return hit / len(meaningful) >= 0.7 or _near_pair(c, tokens)
 
 
 def dedupe_canons(parts: list[list[Canon]]) -> list[Canon]:

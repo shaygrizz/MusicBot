@@ -123,3 +123,13 @@ python -m tools.rare_music --live --deep --case kuunatic
 ```
 
 For one case, add `--sample /path/to/clip.ogg` to check recognition or `--fetch` to test an authorized download in a temporary directory. The report separates metadata matches, rank, source, and file checks. Search latency excludes recognition, file transfer and Telegram. It exits with status 1 if any requested case misses. No bot token or paid account is required.
+
+### MusicBot 1.1
+
+- Exact catalog tracks sent through the bot can be found again by artist and title in SQLite. The index checks duration, preserves version names, and uses ISRC when supplied. Concurrent requests for one URL share the first Telegram upload. New forwards saved to favorites use an owner-specific key. Existing cache rows are retained and are not bulk-indexed.
+- An empty regular search triggers deep search. This includes Internet Archive audio marked CC0 or public domain. The downloader rechecks access, license, selected file and size before accepting a recording. The same upload and duration limits apply to all sources.
+- After normal recognition misses, clips from 5 to under 25 seconds can also be checked for 0.9× and 1.1× playback. The same 24-second overall budget applies.
+- The admin panel has a Search analytics tab. Search measures non-empty bot results, download measures retrieval when a button needs a file, and delivery measures successful audio sends through those buttons. Each series retains 500 outcomes in memory and resets on restart. Provider rows show results or accepted files, failures, and temporary pauses after repeated access errors. Set ADMIN_SEARCH_MISSES=1 only if the admin should see recent unsuccessful text queries.
+- Keep the existing persistent DATA_DIR and bot token. Startup creates the recording index and leaves user tables in place. GET /healthz reports the running version. No new dependencies are needed for the hosted Docker build.
+
+Run `python -m tools.rare_music --validate` for 1,000 offline query variants over 200 recordings. These tests assume a provider returned the intended candidate. They test filtering and ranking only. Run `python -m tools.rare_music --suite --live --limit 18` for a paced sample with actual providers. Match checking is deliberately strict and can miss alternate spellings.

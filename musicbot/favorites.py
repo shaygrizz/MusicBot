@@ -8,7 +8,7 @@ from aiogram import Bot
 from aiogram.exceptions import TelegramBadRequest, TelegramRetryAfter
 from aiogram.types import FSInputFile, InlineKeyboardButton, InlineKeyboardMarkup
 
-from . import db, download, favcache, search, texts
+from . import db, download, favcache, recordings, search, texts
 
 SEND_TRIES = 4  # столько раз ждём, если Telegram просит притормозить (много песен подряд из кэша)
 BLOCK_WAIT_MAX = 150  # секунд: дольше блокировку YouTube не ждём (обычно она 2 минуты)
@@ -37,11 +37,13 @@ def source_key(item: dict) -> str:
     return item.get("url") or search.lazy_for(item["artist"], item["title"], item["duration"])
 
 
-async def _cached(item: dict) -> tuple | None:
+async def _cached(item: dict, user_id: int) -> tuple | None:
     """file_id уже отправленной песни. Пересланная из другого бота песня лежит под «ленивым» ключом."""
     keys = dict.fromkeys([source_key(item), search.lazy_for(item["artist"], item["title"], item["duration"])])
     for key in keys:
-        cached = await db.get_cached(f"audio:{key}")
+        cached = await db.get_cached(f"private:{user_id}:{key}")
+        if not cached:
+            cached = await db.get_cached(f"audio:{key}")
         if cached and item["duration"] and cached[3] and abs(cached[3] - item["duration"]) > 15:
             continue  # в кэше другая версия (не та длительность)
         if cached:
@@ -51,7 +53,7 @@ async def _cached(item: dict) -> tuple | None:
 
 async def prepare_favorite(user_id: int, fav: dict) -> dict:
     """Подготавливает песню к отправке. Порядок: кэш Telegram (мгновенно), файл на диске, и только потом загрузка."""
-    cached = await _cached(fav)
+    cached = await _cached(fav, user_id)
     d = None
     if not cached:
         _, path = await favcache.ensure(
@@ -63,7 +65,7 @@ async def prepare_favorite(user_id: int, fav: dict) -> dict:
 
 async def prepare_track(user_id: int, item: dict) -> dict:
     """Песня из плейлиста: кэш Telegram, иначе обычная загрузка (общий дисковый кэш, подбор версии, проверка длины)."""
-    cached = await _cached(item)
+    cached = await _cached(item, user_id)
     d = None
     if not cached:
         key = source_key(item)
@@ -152,7 +154,10 @@ async def deliver_favorite(bot: Bot, chat_id: int, user_id: int, prep: dict, via
             reply_markup=fav_keyboard(play_id, await db.fav_has(user_id, d.artist, d.title)),
         )
         try:
-            await db.set_cached(f"audio:{url}", sent.audio.file_id, d.title, d.artist, d.duration)
+            if d.source == "favorites":
+                await db.set_cached(f"private:{user_id}:{url}", sent.audio.file_id, d.title, d.artist, d.duration)
+            else:
+                await recordings.save(url, sent.audio.file_id, d, prep.get("meta"))
         except Exception:
             logging.exception("аудио отправлено, но file_id не сохранился")
     finally:

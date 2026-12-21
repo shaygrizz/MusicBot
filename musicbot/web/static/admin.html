@@ -124,7 +124,7 @@ const VIA = { bot: "Bot", app: "Mini App", old: "Earlier" };  // old: запис
 const chip = via => $("span", `chip ${via || "old"}`, VIA[via || "old"]);
 const song = it => `${it.title}${it.artist ? `, ${it.artist}` : ""}`;
 
-const TABS = [["overview", "Overview"], ["users", "Users"], ["tracks", "Tracks"], ["activity", "Activity"]];
+const TABS = [["overview", "Overview"], ["quality", "Search analytics"], ["users", "Users"], ["tracks", "Tracks"], ["activity", "Activity"]];
 const state = { tab: "overview", data: null, q: "", sort: "last", only: "all", open: new Set(), loaded: 0 };
 try { const s = JSON.parse(localStorage.getItem("admin-view") || "{}"); Object.assign(state, { sort: s.sort || "last", only: s.only || "all" }); } catch (e) {}
 const remember = () => { try { localStorage.setItem("admin-view", JSON.stringify({ sort: state.sort, only: state.only })); } catch (e) {} };
@@ -337,7 +337,37 @@ function activityTab(d) {
 
 /* ---------- каркас ---------- */
 
-const RENDER = { overview, users: usersTab, tracks: tracksTab, activity: activityTab };
+function qualityTab(d) {
+  const q = d.quality;
+  if (!q) return [$("div", "muted", "Waiting for diagnostics…")];
+  const tiles = $("div", "tiles"), s = q.series;
+  const pct = x => x && x.count ? Math.round(100*x.ok/x.count)+"%" : "—";
+  const ms = x => x < 1000 ? x+" ms" : (x/1000).toFixed(2)+" s";
+  for (const name of ["Search", "Recognition", "Download", "Delivery"]) {
+    const x = s[name];
+    tiles.append(tile(name, pct(x), x ? x.ok+" of "+x.count+" · median "+ms(x.p50) : "No requests yet"));
+  }
+  tiles.append(tile("Telegram files", num(q.cached), num(q.indexed)+" indexed recordings"),
+    tile("Cached sends", num(s["Telegram cache"]?.ok), "Recent Telegram file reuse"));
+  const rows = Object.entries(s).sort(([a],[b]) => a.localeCompare(b));
+  const sources = rows.filter(([k]) => k.includes(" · "));
+  const main = rows.filter(([k]) => !k.includes(" · "));
+  const report = items => plainList(items, ([name,x]) => [
+    name, "Mean "+ms(x.avg)+" · p95 "+ms(x.p95)+(x.pause ? " · paused "+x.pause+" s" : ""),
+    x.ok+"/"+x.count+" · "+pct(x)
+  ]);
+  const errors = rows.flatMap(([k,x]) => Object.entries(x.errors).map(([why,count]) => [k,why,count]));
+  const out = [tiles, $("h2", null, "Bot requests"), report(main),
+    $("div", "muted", "Search counts non-empty lists. Download counts files retrieved on request. Delivery includes Telegram and cached sends from audio buttons."),
+    $("h2", null, "Providers"), report(sources),
+    $("div", "muted", "Source counts non-empty responses. Backup counts usable files. Stopped searches are excluded."),
+    $("h2", null, "Misses and errors"), plainList(errors, ([k,why,n]) => [k,why,num(n)])];
+  if (q.show_misses) out.push($("h2",null,"Recent empty searches"),plainList(q.misses, ([query,why]) => [query,why,""]));
+  out.push($("div","muted","Last "+q.limit+" completed attempts per metric since restart. Times include failures."));
+  return out;
+}
+
+const RENDER = { overview, quality: qualityTab, users: usersTab, tracks: tracksTab, activity: activityTab };
 
 function drawTabs() {
   const nav = document.getElementById("tabs");

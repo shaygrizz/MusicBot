@@ -95,3 +95,56 @@ async def test_catalog_only_vs_independent_source(monkeypatch, result, deep):
     out = await engine._search_impl(query, 8, deep)
     assert out.results[0].url == source[0].url
     assert not out.results[0].verified and not out.results[0].exact
+
+
+def test_expanded_benchmark_runs_all_synthetic_queries():
+    cases = benchmark["suite"]()
+    summary = benchmark["validate"](cases)
+    assert summary["offline"] and summary["queries"] == 1000 and summary["recordings"] == 200
+    assert summary["groups"] == {
+        "popular": 150,
+        "ru": 100,
+        "european": 100,
+        "asian": 100,
+        "underground": 150,
+        "remix": 100,
+        "ost": 100,
+        "archive": 100,
+        "independent": 100,
+    }
+    by_variant = summary["synthetic_top1_by_variant"]
+    assert by_variant["full"] == by_variant["reverse"] == by_variant["title"] == 200
+    assert by_variant["artist_typo"] >= 196 and by_variant["title_typo"] >= 198
+    assert sum(by_variant.values()) == summary["synthetic_top1_total"]
+    assert cases["european.01.full"][:2] == ("Silly", "Ich sag nicht ja")
+
+
+def test_suite_sampling_is_reproducible_across_categories():
+    cases = benchmark["suite"]()
+    sample = benchmark["sample_cases"]
+    first = sample(cases, 9, 42)
+    assert len(first) == len({key.split(".")[0] for key in first}) == 9
+    assert first == sample(cases, 9, 42)
+    assert first != sample(cases, 9, 43)
+    assert sample(first, 20, 42) == first
+
+
+async def test_live_benchmark_pauses_and_stops_on_empty_results(monkeypatch, capsys):
+    import json
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from musicbot import db
+
+    run = benchmark["run"]
+    measure, sleep = AsyncMock(), AsyncMock()
+    monkeypatch.setitem(run.__globals__, "measure", measure)
+    monkeypatch.setattr(db, "init_db", AsyncMock())
+    monkeypatch.setitem(run.__globals__, "asyncio", SimpleNamespace(sleep=sleep))
+    monkeypatch.setattr(engine, "_background", set())
+    assert await run(SimpleNamespace(interval=5, fetch=False), TRACKS) == 1
+    assert measure.await_count == 3 and sleep.await_count == 2
+    assert all(call.args == (5,) for call in sleep.await_args_list)
+    summary = json.loads(capsys.readouterr().out.splitlines()[-1])
+    assert summary["stopped_early"] and summary["cases"] == 3
+    assert summary["metadata_hits"] == 0 and summary["files_ok"] is None

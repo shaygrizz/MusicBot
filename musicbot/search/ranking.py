@@ -20,7 +20,7 @@ STRONG_DUR = 3  # разница длительности (с), при кото�
 OFFICIAL_DUR = 6  # то же для «официальных» источников (YouTube Music, VK), где длительность надёжнее
 
 # приоритет источника: меньше — выше в списке
-PRIORITY = {"verified": 0, "top": 1, "ytm": 1, "sc": 2, "ytmv": 3, "yt": 4, "hm": 4, "au": 4, "bad": 5}
+PRIORITY = {"ia": 2, "verified": 0, "top": 1, "ytm": 1, "sc": 2, "ytmv": 3, "yt": 4, "hm": 4, "au": 4, "bad": 5}
 
 
 def artist_ok(r: SearchResult, c: Canon) -> bool:
@@ -122,6 +122,8 @@ def merge(
         c = verify(r, canons)
         if c:  # нашли совпадение в каталоге — подставляем чистые название, исполнителя, обложку
             r.verified = True
+            if r.exact and c.isrc:
+                r.isrc = c.isrc
             r.title, r.artist = c.title, c.artist
             if c.thumb and not r.thumb_url:
                 r.thumb_url = c.thumb
@@ -134,7 +136,7 @@ def merge(
 
     def priority(r):
         score = rank(r, query)
-        if prefer_backup and r.exact and r.source in ("sc", "hm", "au"):
+        if prefer_backup and r.exact and r.source in ("sc", "hm", "au", "ia"):
             return 0
         return score
 

@@ -21,7 +21,7 @@ from aiogram.exceptions import TelegramBadRequest
 from aiogram.types import FSInputFile
 from aiohttp import ClientSession, ClientTimeout, web
 
-from .. import audiocache, charts, db, download, favcache, net, paths, search, texts
+from .. import __version__, audiocache, charts, db, download, favcache, net, paths, recordings, search, texts
 from .. import favorites as favlib  # внутри make_app есть обработчик с именем favorites
 from ..download import Downloaded, SearchResult
 from ..download.youtube import YT_PROXY
@@ -878,7 +878,7 @@ def make_app(bot: Bot | None, bot_token: str, bot_username: str, allowed: set[in
         return web.json_response({"items": items})
 
     async def health(_: web.Request):
-        return web.json_response({"ok": True})
+        return web.json_response({"ok": True, "version": __version__})
 
     async def resolve(request: web.Request):
         """Версии трека: точное совпадение по названию и длительности — первым."""
@@ -1038,7 +1038,7 @@ def make_app(bot: Bot | None, bot_token: str, bot_username: str, allowed: set[in
         if mode == "chat":
             if bot is None:
                 raise web.HTTPServiceUnavailable(text="no bot")
-            cached = await db.get_cached(f"audio:{r.url}")
+            cached = await db.get_cached(f"audio:{r.url}") or await recordings.lookup(r)
             if cached and (not r.duration or not cached[3] or abs(cached[3] - r.duration) <= 15):
                 file_id, title, artist, duration = cached
                 try:
@@ -1073,7 +1073,7 @@ def make_app(bot: Bot | None, bot_token: str, bot_username: str, allowed: set[in
                 duration=d.duration,
                 thumbnail=thumb,
             )
-            await db.set_cached(f"audio:{r.url}", sent.audio.file_id, d.title, d.artist, d.duration)
+            await recordings.save(r.url, sent.audio.file_id, d, r)
             return web.json_response({"ok": True})
         return web.json_response(
             {

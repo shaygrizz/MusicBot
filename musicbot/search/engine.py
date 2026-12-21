@@ -12,6 +12,7 @@ from ..download import (
     SearchResult,
     youtube_block_left,
 )
+from ..providers import archive
 from ..textutil import flat, norm
 from .catalogs import canon_relevant, dedupe_canons, deezer, deezer_artist, genius, itunes, yandex
 from .exact import is_clean_canon, is_exact
@@ -81,7 +82,7 @@ async def _to_db(key: str, out: Outcome) -> None:
 
 
 # меняется, когда меняются правила поиска: старые сохранённые выдачи после выкатки просто перестают находиться
-DB_KEY_VERSION = "v4|"
+DB_KEY_VERSION = "v5|"
 PARTIAL_TTL = 600  # неполная выдача живёт 10 минут и только в памяти: источник мог просто запнуться
 _background: set[asyncio.Task] = set()
 
@@ -152,6 +153,7 @@ async def _search_impl(query: str, limit: int, deep: bool, fast_only: bool = Fal
         if len(words) >= 4:  # похоже на строчку из песни — ищем ещё и «текстовые» ролики
             slow["lyr"] = T(safe_call(search_ytm, q + " lyrics", "videos", "ytmv"))
         if deep:
+            slow["archive"] = T(safe_call(archive.search, q, 5))
             slow["gen"] = T(safe_call(genius, q))
             slow["oa"] = T(safe_call(search_ytm, q + " official audio", "videos", "ytmv"))
             slow["lyr2"] = T(safe_call(search_ytm, q + " lyrics", "songs", "ytm"))
