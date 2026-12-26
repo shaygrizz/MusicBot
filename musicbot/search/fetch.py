@@ -6,7 +6,7 @@ import re
 import time
 from dataclasses import dataclass, replace
 
-from .. import audiocache
+from .. import audiocache, telegram_cache
 from ..download import (
     TOO_BIG,
     Downloaded,
@@ -237,7 +237,9 @@ async def _load_audio(url: str, meta: SearchResult | None) -> Downloaded:
             hit.title, hit.artist = meta.title, meta.artist or hit.artist
         logging.info("аудио: диск, %.3f с", time.monotonic() - start)
         return hit
-    d = await _fetch_audio(url, meta)
+    d = await telegram_cache.restore(url, meta, DOWNLOAD_DIR)
+    if d is None:
+        d = await _fetch_audio(url, meta)
     await asyncio.to_thread(audiocache.put, [url, d.origin], d)
     logging.info("аудио: %s, %.2f с", d.source, time.monotonic() - start)
     return d

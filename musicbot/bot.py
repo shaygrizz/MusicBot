@@ -42,6 +42,7 @@ from . import (
     recordings,
     restore,
     search,
+    telegram_cache,
     texts,
     tunnel,
 )
@@ -1042,6 +1043,7 @@ async def main():
     await db.init_db()
     warm_task = asyncio.create_task(search.keep_warm())  # noqa: F841 — прогрев: поиск идёт по готовым соединениям
     bot = Bot(TOKEN)
+    telegram_cache.configure(bot)
     dp = Dispatcher()
     dp.update.outer_middleware(LangMiddleware())
     dp.include_router(playlist_bot.router)  # раньше общего: ссылки на плейлисты и пересланные песни

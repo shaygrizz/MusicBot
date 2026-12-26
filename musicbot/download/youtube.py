@@ -1,4 +1,4 @@
-"""Скачивание с YouTube: прямая ссылка, параллельная загрузка кусками, запасные клиенты."""
+"""Скачивание с YouTube: прямая ссылка, параллельная загрузка кусками, повторное использование ссылок."""
 
 import asyncio
 import logging
@@ -9,6 +9,7 @@ import threading
 import time
 from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 from contextlib import contextmanager, nullcontext
+from copy import deepcopy
 from pathlib import Path
 
 import requests
@@ -16,6 +17,7 @@ import yt_dlp
 
 from .. import net, paths
 from .models import MAX_SIZE, SearchResult
+from .urls import audio_url
 
 PARALLEL_PARTS = 3
 
@@ -222,6 +224,7 @@ _extracting: dict[str, Future] = {}
 
 
 def _yt_info(url: str) -> dict:
+    url = audio_url(url)
     # Прогрев, плеер и кнопка могут одновременно запросить одну прямую ссылку.
     with _info_lock:
         job = _extracting.get(url)
@@ -244,12 +247,19 @@ def _yt_info(url: str) -> dict:
             _extracting.pop(url)
 
 
+def _cached_info(url: str) -> dict | None:
+    with _info_lock:
+        hit = _info_cache.get(audio_url(url))
+    if hit and time.time() - hit[0] < INFO_TTL:
+        return hit[1]
+    return None
+
+
 def _extract_info(url: str) -> dict:
     if youtube_block_left():
         raise RuntimeError(BLOCKED_MESSAGE)
-    hit = _info_cache.get(url)
-    if hit and time.time() - hit[0] < INFO_TTL:
-        return hit[1]
+    if hit := _cached_info(url):
+        return hit
     opts = youtube_opts(
         {
             "quiet": True,
@@ -282,7 +292,8 @@ def stream_source(url: str) -> tuple[str, dict, str] | None:
 
 def forget(url: str) -> None:
     """Ссылка протухла (403): в следующий раз извлечём заново."""
-    _info_cache.pop(url, None)
+    with _info_lock:
+        _info_cache.pop(audio_url(url), None)
 
 
 async def warm(url: str) -> None:
@@ -337,10 +348,6 @@ def fast_audio(url: str, workdir: Path) -> tuple[Path, dict]:
     return raw, info
 
 
-# web_embedded добавлен ради возрастных ограничений; без PO-токена все запасные клиенты на обычном ролике отвечают
-# «format is not available», поэтому длинный список только удлинял бы путь ошибки
-ALT_YT_CLIENTS = ["tv", "web_embedded", "web_safari", "mweb", "ios"]
-
 TOO_BIG = "File exceeds 50 MB"
 
 
@@ -376,10 +383,23 @@ def ytdlp_run(
             opts["postprocessors"] = [{"key": "FFmpegThumbnailsConvertor", "format": "jpg", "when": "before_dl"}]
     opts.update(extra or {})
 
-    with player_request() if is_yt else nullcontext(), yt_dlp.YoutubeDL(opts) as ydl:
-        info = ydl.extract_info(url, download=True)
-        if "entries" in info:
-            info = info["entries"][0]
+    # A format without a known byte count cannot use ranges. yt-dlp can still
+    # download it from the existing result, without asking the player again.
+    cached = _cached_info(url) if is_yt and kind == "audio" and not extra else None
+    if cached and cached.get("url") and cached.get("formats"):
+        if youtube_block_left():
+            raise RuntimeError(BLOCKED_MESSAGE)
+        try:
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                info = ydl.process_ie_result(deepcopy(cached), download=True)
+        except Exception:
+            forget(url)
+            raise
+    else:
+        with player_request() if is_yt else nullcontext(), yt_dlp.YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(url, download=True)
+            if "entries" in info:
+                info = info["entries"][0]
     media = [
         p
         for p in workdir.iterdir()

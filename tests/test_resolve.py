@@ -99,29 +99,20 @@ async def test_a_miss_names_what_was_found_and_why(monkeypatch, result):
     assert why and why[0][1] == "другой исполнитель"  # первым — то, что ближе всего (название совпало)
 
 
-async def test_song_waits_out_a_youtube_block_and_is_tried_again(monkeypatch):
-    calls = []
+async def test_playlist_moves_on_without_waiting_for_youtube(monkeypatch):
+    from unittest.mock import AsyncMock
 
-    async def fake_fetch(url, meta):
-        calls.append(url)
-        if len(calls) == 1:
-            raise RuntimeError("YouTube временно пропущен (недавняя блокировка IP)")
-        return "file"
-
-    async def no_cache(item, user_id):
-        return None
-
-    slept = []
-
-    async def fake_sleep(s):
-        slept.append(s)
-
-    monkeypatch.setattr(favorites, "_cached", no_cache)
-    monkeypatch.setattr(favorites.search, "fetch_audio", fake_fetch)
+    fetch_song = AsyncMock(side_effect=[RuntimeError("YouTube временно пропущен"), "file"])
+    monkeypatch.setattr(favorites, "_cached", AsyncMock(return_value=None))
+    monkeypatch.setattr(favorites.search, "fetch_audio", fetch_song)
     monkeypatch.setattr(favorites.download, "youtube_block_left", lambda: 100.0)
-    monkeypatch.setattr(favorites.asyncio, "sleep", fake_sleep)
-    prep = await favorites.prepare_track(1, {"artist": "A", "title": "T", "duration": 200, "url": ""})
-    assert prep["d"] == "file" and len(calls) == 2 and slept == [102.0]
+    monkeypatch.setattr(favorites.asyncio, "sleep", AsyncMock())
+    item = {"artist": "A", "title": "T", "duration": 200, "url": ""}
+    with pytest.raises(RuntimeError, match="YouTube"):
+        await favorites.prepare_track(1, item)
+    prep = await favorites.prepare_track(1, dict(item, title="Next"))
+    assert prep["d"] == "file"
+    favorites.asyncio.sleep.assert_not_awaited()
 
 
 async def test_failure_without_a_block_is_not_retried(monkeypatch):

@@ -56,8 +56,14 @@ _SELECT = """SELECT c.file_id,c.title,c.artist,c.duration,r.url,r.cover,r.isrc
     FROM recording_index r JOIN cache c ON c.key='audio:'||r.url WHERE """
 
 
-async def lookup(meta):
-    if not meta or not (meta.exact or meta.verified) or meta.loose or not meta.artist or not meta.duration:
+async def lookup(meta, *, catalog_key=False):
+    if (
+        not meta
+        or not (meta.exact or meta.verified or catalog_key)
+        or meta.loose
+        or not meta.artist
+        or not meta.duration
+    ):
         return None
     code = _code(meta.isrc)
     async with aiosqlite.connect(db.DB_PATH) as conn:

@@ -231,8 +231,10 @@ async def test_blocked_youtube_skips_speculative_search(monkeypatch, result):
 
 
 def test_direct_link_can_find_backup_by_title(tmp_path, monkeypatch):
-    details = {"title": "Artist - Song (OFFICIAL VIDEO)", "author": "Channel", "lengthSeconds": "200"}
-    monkeypatch.setattr(fallbacks, "get_ytm", lambda: SimpleNamespace(get_song=lambda vid: {"videoDetails": details}))
+    details = {"videoId": "abcdefghijk", "title": "Song", "artists": [{"name": "Artist"}], "length": "3:20"}
+    ytm = SimpleNamespace(get_watch_playlist=lambda **kwargs: {"tracks": [details]})
+    monkeypatch.setattr(fallbacks, "get_ytm", lambda: ytm)
+    monkeypatch.setattr(fallbacks, "youtube_block_left", lambda: 0)
     monkeypatch.setattr(fallbacks, "probe_duration", lambda _: 200)
     monkeypatch.setattr(fallbacks, "_hitmo_by_title", lambda meta, wd: (track(wd).path, {}))
     choices = list(fallbacks.title_fallbacks("https://youtu.be/abcdefghijk", "audio", None))

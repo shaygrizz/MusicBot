@@ -59,7 +59,9 @@ Song recognition additionally needs `shazamio` (see `requirements-docker.txt`).
 
 The bot reuses Telegram file IDs and local audio before contacting a source. Keep `DATA_DIR` on persistent storage so these caches and the seven-day button records survive deployments. Leave room for SQLite and temporary downloads.
 
-Simultaneous requests for the same track share a download in each bot process. When a title search needs a backup, the next source can start after 350 ms. Two sources at most compete for one track. An unavailable cover can add up to 250 ms after audio processing.
+Simultaneous requests for the same track share a download in each bot process. During a YouTube verification or rate-limit pause, both eligible backup providers start immediately, preferring SoundCloud and Audius. Otherwise the second provider starts after the first fails or takes 350 ms. At most two backup providers compete for one track. Playlists report missed tracks and continue without waiting for the pause to expire. An unavailable cover can add up to 250 ms after audio processing.
+
+On a disk miss, the Mini App, Wave and favorites can recover a previously delivered file from Telegram by YouTube video ID or an unambiguous indexed catalog match. The bot checks file size and duration before caching it again. Private forwarded files are excluded. Favorites backfill and Wave's five-track lookahead remain enabled.
 
 Standard MP3 and M4A files that fit the bot's size limit keep their quality. Large audio files can be converted to MP3 at a lower bitrate, down to 64 kbps. If even that exceeds the budget, the bot reports a size error.
 

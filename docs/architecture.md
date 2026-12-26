@@ -37,12 +37,13 @@ well-known songs are accepted.
 
 ## Download (`musicbot/download`)
 
-`chain.py` tries YouTube (parallel range download, plain yt-dlp, alternative clients), then falls back by title to
-SoundCloud, hitmotop and dydki. After every download `fetch.py` compares the real file length with the catalog and
-rejects files that are off by more than 20 s, so a wrong song is never delivered under the right title.
+`chain.py` tries YouTube first for a YouTube URL. A stream and a download for the same video share one
+player result. If the byte count is unknown, yt-dlp can use the existing result instead of requesting another one.
+Pasted links use public metadata to identify a song when the original file is unavailable.
 
-YouTube is skipped for two minutes after a real IP block ("not a bot"). A single 403 or 429 on one video does not
-disable it for other songs.
+After a verification request or HTTP 429 the bot pauses player access for 2–30 minutes. It starts up to two
+eligible backup providers immediately, preferring SoundCloud and Audius. A single 403 can indicate an expired
+URL and does not disable YouTube globally. Playlist delivery skips unavailable tracks without waiting for a retry.
 
 ## Speed
 
@@ -58,15 +59,11 @@ transfer itself (parallel ranges do not help, the limit is bandwidth). Everythin
 | Mini App sheet | versions come from the fast sources only; opening the sheet extracts the audio link of the top versions (no full download: it would compete with the stream for bandwidth); **Play** streams through `/api/stream/{tok}`, a proxy with `Range` support (the YouTube link is bound to the server's IP); a stream that ran from the first to the last byte is remuxed, length-checked and stored in the shared cache, so the song is fetched from YouTube once; if the WebView reports an error or does not start within 7 s, the page falls back to the whole file |
 | download pipeline | the cover downloads in parallel with the audio; the length check reads the header with `mutagen` and runs `ffprobe` only as a fallback |
 
-YouTube link extractions are limited to `YT_EXTRACT_PARALLEL` (3) at once: warming and prefetching request links in bursts, and
-too many raise the risk of the "not a bot" IP block.
-
-When YouTube does block the IP (`not a bot`), `download/youtube.py` keeps one shared flag for 2 minutes: downloads, warming,
-prefetching and the Mini App stop calling YouTube, and `search/fetch.py` goes straight to the fallback sources by name
-(hitmotop, SoundCloud, dydki; each file is length-checked, a wrong one means "try the next source"). When they fail too,
-YouTube gets one last attempt that ignores the flag, and the error names both reasons. An age gate or a missing format
-("Sign in to confirm your age", "Requested format is not available") is a per-video failure and never sets the flag.
-`YT_PROXY` and `cookies.txt` are the ways to get through a real block.
+`YT_EXTRACT_PARALLEL` defaults to one player extraction at a time. After a pause, one real request checks
+recovery while other requests can still use the caches or alternative providers. On local cache misses,
+`telegram_cache.py` can restore previously delivered MP3 or M4A audio using the bot's existing file ID.
+The lookup uses a canonical YouTube URL or a matching entry from the verified recording index.
+It never reads private forwards. A failed or incomplete transfer falls through to the usual providers.
 
 A stream that started through the proxy keeps using it: the cached file is remuxed and its bytes differ, so a seek
 must not switch sources mid-play.
