@@ -56,7 +56,13 @@ _SELECT = """SELECT c.file_id,c.title,c.artist,c.duration,r.url,r.cover,r.isrc
     FROM recording_index r JOIN cache c ON c.key='audio:'||r.url WHERE """
 
 
-async def lookup(meta, *, catalog_key=False):
+async def lookup(meta):
+    row = await indexed_recording(meta)
+    return row[:4] if row else None
+
+
+async def indexed_recording(meta, *, catalog_key=False):
+    """Return the file ID and original URL of an unambiguous public catalog match."""
     if (
         not meta
         or not (meta.exact or meta.verified or catalog_key)
@@ -84,7 +90,7 @@ async def lookup(meta, *, catalog_key=False):
         rows = await cur.fetchall()
     if not rows or len(rows) == 10 or len({r[6] for r in rows if r[6]}) > 1:
         return None
-    return rows[0][:4]
+    return rows[0][:5]
 
 
 async def quick(query: str):

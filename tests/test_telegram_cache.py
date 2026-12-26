@@ -90,3 +90,65 @@ async def test_invalid_copy_falls_through_and_cleans_up(stored, monkeypatch, tmp
     d.cleanup()
     provider.assert_awaited_once()
     assert not list(fetch.DOWNLOAD_DIR.glob("*"))
+
+
+async def test_indexed_file_on_disk_works_even_when_telegram_is_offline(stored, tmp_path):
+    from musicbot import audiocache
+
+    api, meta = stored
+    wd = tmp_path / "indexed"
+    wd.mkdir()
+    path = wd / "demo.m4a"
+    path.write_bytes(b"audio")
+    audiocache.put([YT], Downloaded(path, None, "Track", "Artist", 180, "fixture", wd))
+    url = lazy_for("Artist", "Track", 180)
+    hit = await fetch.fetch_audio(url, replace(meta, url=url, exact=False))
+    assert hit.source == "cache" and hit.path.read_bytes() == b"audio"
+    hit.cleanup()
+    api.get_file.assert_not_awaited()
+    fetch._fetch_audio.assert_not_awaited()
+
+
+@pytest.mark.parametrize("first", ["telegram", "provider", "failed_provider"])
+async def test_slow_telegram_does_not_hold_back_available_audio(stored, tmp_path, monkeypatch, first):
+    _, meta = stored
+    monkeypatch.setattr(fetch, "youtube_block_left", lambda: 120)
+    monkeypatch.setattr(fetch, "RESTORE_HEAD_START", 0.01)
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def track(source):
+        if source == "provider":
+            started.set()
+            if first == "failed_provider":
+                raise RuntimeError("backup unavailable")
+        if source != first:
+            await release.wait()
+        folder = tmp_path / source
+        folder.mkdir()
+        path = folder / "file.mp3"
+        path.write_bytes(b"audio")
+        return Downloaded(path, None, "Track", "Artist", 180, source, folder)
+
+    async def recovery(*args):
+        await started.wait()
+        return await track("telegram")
+
+    async def provider(*args):
+        return await track("provider")
+
+    monkeypatch.setattr(telegram_cache, "restore", recovery)
+    monkeypatch.setattr(fetch, "_fetch_audio", provider)
+    task = asyncio.create_task(fetch.fetch_audio(YT, meta))
+    await asyncio.wait_for(started.wait(), timeout=1)
+    if first == "failed_provider":
+        release.set()
+    try:
+        result = await asyncio.wait_for(task, timeout=1)
+        assert result.source == ("provider" if first == "provider" else "telegram")
+        result.cleanup()
+    finally:
+        release.set()
+        await asyncio.gather(*fetch._late_downloads, return_exceptions=True)
+    assert not (tmp_path / "provider").exists()
+    assert not (tmp_path / "telegram").exists()

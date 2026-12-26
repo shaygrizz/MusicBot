@@ -101,6 +101,10 @@ A `Dockerfile` is included. The image bundles Python 3.12, Node.js (yt-dlp's JS 
 
 A YouTube verification challenge or HTTP 429 pauses player access for 2 minutes. Repeated refusals double the delay up to 30 minutes. The next user request tests recovery. The admin Search tab shows the last observed player state and the remaining pause. Metadata search, local files and other audio providers continue to work. A personal YouTube session is not required and may expose your account to restrictions.
 
+The optional `DATA_DIR/cookies.txt` is a private Netscape-format file. Keep it out of Git and logs. The bot reads only unexpired YouTube-domain entries (including session entries) into a separate in-memory copy for each yt-dlp request. The startup log reports file status only. `loaded` does not verify login or guarantee access. Do not attach a personal account to a public bot.
+
+During player pauses the normal search returns a named, duration-checked alternative as soon as the catalog confirms it. Deep search keeps its broader search window. If a Telegram restore is still running after 250 ms during a pause, the normal backups start alongside it. A cache miss starts them immediately.
+
 ## Disclaimer
 
 A personal project. Some fallback sources are third-party aggregators that are not licensed by rights holders; use the bot only for content you have the right to download, and respect each service's terms.

@@ -22,6 +22,7 @@ from .youtube import (
     BLOCKED_MESSAGE,
     TOO_BIG,
     YT_PROXY,
+    cookie_status,
     cookies_usable,
     fast_audio,
     is_bot_block,
@@ -246,7 +247,7 @@ def init() -> None:
     logging.info(
         "yt-dlp %s, куки YouTube: %s, прокси: %s",
         yt_dlp.version.__version__,
-        "есть" if cookies_usable() else "нет",
+        cookie_status(),
         "да" if YT_PROXY else "нет",
     )
     shutil.rmtree(DOWNLOAD_DIR, ignore_errors=True)

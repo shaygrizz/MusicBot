@@ -1,6 +1,7 @@
 """Скачивание с YouTube: прямая ссылка, параллельная загрузка кусками, повторное использование ссылок."""
 
 import asyncio
+import io
 import logging
 import os
 import re
@@ -159,46 +160,69 @@ YT_AUDIO_FORMAT = (
 )
 
 
-COOKIES_FILE = paths.COOKIES  # необязательно: куки из браузера помогают против блокировок
+COOKIES_FILE = paths.COOKIES
 FORCE_IPV4 = os.getenv("YT_FORCE_IPV4", "1") != "0"
 
 
-_cookies_checked: tuple[tuple[str, float], bool] | None = None  # ((файл, время изменения), годится ли он)
+def _cookie_input() -> tuple[str, io.StringIO | None]:
+    """Give each yt-dlp instance its own cookie jar. Never write to the operator's file."""
+    try:
+        with COOKIES_FILE.open("rb") as source:
+            raw = source.read(1024 * 1024 + 1)
+        if len(raw) > 1024 * 1024:
+            return "oversized", None
+        lines = raw.decode("utf-8-sig").splitlines()
+    except FileNotFoundError:
+        return "missing", None
+    except (OSError, UnicodeError):
+        return "unreadable", None
+
+    rows = []
+    expired = False
+    now = time.time()
+    for line in lines:
+        line = line.removeprefix("#HttpOnly_")
+        if not line.strip() or line.startswith("#"):
+            continue
+        fields = line.split("\t")
+        if len(fields) != 7:
+            continue
+        domain, subdomains, path, secure, expires, name, value = fields
+        if not re.fullmatch(r"\.?(?:[a-z0-9-]+\.)*youtube\.com", domain, re.I):
+            continue
+        if subdomains != ("TRUE" if domain.startswith(".") else "FALSE") or secure not in {"TRUE", "FALSE"}:
+            continue
+        if not path.startswith("/") or not name or not value or "\x00" in line:
+            continue
+        if expires:
+            if not re.fullmatch(r"[0-9]{1,12}(?:\.[0-9]+)?", expires):
+                continue
+            until = int(expires.split(".")[0])
+            if until and until <= now:
+                expired = True
+                continue
+            fields[4] = str(until)
+        rows.append("\t".join(fields))
+    if not rows:
+        return ("expired" if expired else "empty" if not raw.strip() else "invalid"), None
+    return "loaded", io.StringIO("# Netscape HTTP Cookie File\n" + "\n".join(rows) + "\n")
 
 
 def cookies_usable() -> bool:
-    """cookies.txt есть и он в формате Netscape. Файл в другом формате (например, JSON из расширения браузера)
-    yt-dlp не принимает и роняет каждое скачивание; такой файл пропускаем и один раз пишем об этом в лог."""
-    global _cookies_checked
-    try:
-        stamp = (str(COOKIES_FILE), COOKIES_FILE.stat().st_mtime)
-    except OSError:
-        return False
-    if _cookies_checked and _cookies_checked[0] == stamp:
-        return _cookies_checked[1]
-    try:
-        head = COOKIES_FILE.read_text(encoding="utf-8", errors="replace")[:20000].lstrip("\ufeff")
-    except OSError:
-        head = ""
-    lines = [ln for ln in head.splitlines() if ln.strip()]
-    ok = bool(lines) and (
-        lines[0].startswith(("# Netscape HTTP Cookie File", "# HTTP Cookie File"))
-        or any(len(ln.split("\t")) == 7 for ln in lines if not ln.startswith("#"))
-    )
-    if not ok:
-        logging.warning(
-            "%s не в формате Netscape (нужна первая строка «# Netscape HTTP Cookie File»): работаем без куки",
-            COOKIES_FILE,
-        )
-    _cookies_checked = (stamp, ok)
-    return ok
+    return _cookie_input()[1] is not None
+
+
+def cookie_status() -> str:
+    """Format and expiry only. No cookie names, account details or claim of successful login."""
+    return _cookie_input()[0]
 
 
 def youtube_opts(opts: dict) -> dict:
     """Настройки среды для yt-dlp. Доступность конкретного ролика определяет YouTube."""
     out = dict(opts)
-    if cookies_usable():
-        out["cookiefile"] = str(COOKIES_FILE)
+    _, jar = _cookie_input()
+    if jar is not None:
+        out["cookiefile"] = jar
     if os.getenv("YTDLP_JS_RUNTIME"):  # в образе это Node.js
         out["js_runtimes"] = {os.environ["YTDLP_JS_RUNTIME"]: {}}
     if YT_PROXY:

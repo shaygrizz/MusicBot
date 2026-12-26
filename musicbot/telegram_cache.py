@@ -9,7 +9,7 @@ from pathlib import Path
 
 from aiogram import Bot
 
-from . import db
+from . import audiocache, db
 from .download import Downloaded, SearchResult, probe_duration
 
 _bot: Bot | None = None
@@ -25,7 +25,8 @@ def configure(bot: Bot) -> None:
 async def _lookup(url: str, meta: SearchResult | None):
     # Never read private:* keys or old lazy:* entries that may be user forwards.
     if _WATCH.fullmatch(url):
-        return await db.get_cached("audio:" + url)
+        cached = await db.get_cached("audio:" + url)
+        return (*cached, url) if cached else None
     if not url.startswith("lazy://") or not meta or meta.loose:
         return None
     from . import recordings
@@ -33,7 +34,7 @@ async def _lookup(url: str, meta: SearchResult | None):
 
     if url != lazy_for(meta.artist, meta.title, meta.duration):
         return None
-    return await recordings.lookup(meta, catalog_key=True)
+    return await recordings.indexed_recording(meta, catalog_key=True)
 
 
 async def restore(url: str, meta: SearchResult | None, root: Path) -> Downloaded | None:
@@ -46,9 +47,16 @@ async def restore(url: str, meta: SearchResult | None, root: Path) -> Downloaded
             cached = await _lookup(url, meta)
         if not cached:
             return None
-        file_id, title, artist, duration = cached
+        file_id, title, artist, duration, origin = cached
         if not duration or (meta and meta.duration and abs(duration - meta.duration) > 3):
             return None
+        if origin != url:
+            hit = await asyncio.to_thread(audiocache.get, origin, root)
+            if hit:
+                if hit.duration and abs(hit.duration - duration) <= 3:
+                    hit.title, hit.artist = title, artist
+                    return hit
+                hit.cleanup()
         async with asyncio.timeout(1.5):
             remote = await bot.get_file(file_id)
         suffix = Path(remote.file_path or "").suffix.lower()
