@@ -164,26 +164,38 @@ async def _search_impl(query: str, limit: int, deep: bool, fast_only: bool = Fal
     lyric = T(safe_call(lyric_candidates, q)) if len(words) >= LYRIC_MIN_WORDS and not fast_only else None
     # Deezer и проверка «это имя исполнителя?» отвечают первыми — по ним решаем, что делать дальше
     # Долгая проверка исполнителя не должна задерживать однозначное «исполнитель + трек».
+    allow_early = EARLY_EXIT and not deep and not paused
+    prefer_backup = EARLY_EXIT and not deep and paused and bool(slow)
     waiting = set(fast.values())
+    if prefer_backup:
+        waiting.update(slow.values())
+
+    def named_match(tasks):
+        refs = [
+            c
+            for key in ("dz", "it", "ym")
+            for c in finished(fast[key])
+            if norm(c.artist) and norm(c.title) and flat(q) == flat(c.artist + c.title) and is_clean_canon(c)
+        ]
+        return any(
+            is_exact(r, c)
+            for task in tasks
+            for r in finished(task)
+            for c in refs
+            if not paused or (c.duration and r.duration)
+        )
+
     direct_match = False
-    allow_early = EARLY_EXIT and not deep and not youtube_block_left()
     while not (fast["dz"].done() and fast["art"].done()):
         left = start + FAST_DEADLINE - loop.time()
         if left <= 0 or finished(fast["art"]):
             break
         _, waiting = await asyncio.wait(waiting, timeout=left, return_when=asyncio.FIRST_COMPLETED)
-        if allow_early and not finished(fast["art"]):
-            named_refs = [
-                c
-                for key in ("dz", "it", "ym")
-                for c in finished(fast[key])
-                if norm(c.artist) and norm(c.title) and flat(q) == flat(c.artist + c.title) and is_clean_canon(c)
-            ]
-            if named_refs and any(
-                is_exact(r, c) for key in ("top", "ytm") for r in finished(fast[key]) for c in named_refs
-            ):
-                direct_match = True
-                break
+        if not finished(fast["art"]) and (
+            (allow_early and named_match((fast["top"], fast["ytm"]))) or (prefer_backup and named_match(slow.values()))
+        ):
+            direct_match = True
+            break
 
     # Deezer или проверка исполнителя не успели: «aurora» могла остаться без списка песен исполнителя
     catalog_missed = not fast["dz"].done() or not fast["art"].done()
@@ -240,9 +252,15 @@ async def _search_impl(query: str, limit: int, deep: bool, fast_only: bool = Fal
     # а когда точный трек уже найден и есть из чего выбрать, остальных быстрых тоже не ждём
     deadline = max(start + FAST_DEADLINE, loop.time() + 0.3)
     pending, early = set(group), direct_match
+    if prefer_backup:
+        pending.update(slow.values())
     while pending and not early and (left := deadline - loop.time()) > 0:
+        if prefer_backup and not pending.intersection(group):
+            break
         _, pending = await asyncio.wait(pending, timeout=left, return_when=asyncio.FIRST_COMPLETED)
-        if allow_early and pending and _good_enough(merge(*collect(), q, limit)):
+        if (allow_early and pending and _good_enough(merge(*collect(), q, limit))) or (
+            prefer_backup and named_match(slow.values())
+        ):
             early = True
             break
     late = [k for k, t in fast.items() if not t.done()]
@@ -263,7 +281,13 @@ async def _search_impl(query: str, limit: int, deep: bool, fast_only: bool = Fal
         late.append("медленные не ждали")
         slow = {}
     left = max(0.0, (DEEP_DEADLINE if deep else SOFT_DEADLINE) - (loop.time() - start))
-    if left and slow:
+    if prefer_backup:
+        # Keep completed alternatives in the pool. Only wait for missing matches.
+        waiting = {t for t in slow.values() if not t.done()}
+        while waiting and left > 0 and not named_match(slow.values()):
+            _, waiting = await asyncio.wait(waiting, timeout=left, return_when=asyncio.FIRST_COMPLETED)
+            left = start + SOFT_DEADLINE - loop.time()
+    elif left and slow:
         await asyncio.wait(slow.values(), timeout=left)
     extra_canons: list[Canon] = []
     for key, t in slow.items():

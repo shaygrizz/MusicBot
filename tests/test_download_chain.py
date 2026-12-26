@@ -147,14 +147,14 @@ def test_fallback_sources_reach_their_providers(monkeypatch, tmp_path):
 def test_every_youtube_request_gets_cookies_js_runtime_and_ipv4(monkeypatch, tmp_path):
     """Куки и JS-движок раньше получал только запасной способ скачивания, а основной путь шёл без них."""
     cookies = tmp_path / "cookies.txt"
-    cookies.write_text("# Netscape HTTP Cookie File")
+    cookies.write_text("# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t0\tfixture\ttest\n")
     monkeypatch.setattr(youtube, "COOKIES_FILE", cookies)
     monkeypatch.setenv("YTDLP_JS_RUNTIME", "node")
     monkeypatch.setattr(youtube, "FORCE_IPV4", True)
     opts = youtube.youtube_opts({"quiet": True})
+    assert opts.pop("cookiefile").read() == cookies.read_text()
     assert opts == {
         "quiet": True,
-        "cookiefile": str(cookies),
         "js_runtimes": {"node": {}},
         "source_address": "0.0.0.0",
     }
@@ -169,19 +169,18 @@ def test_cookies_file_in_the_wrong_format_is_skipped_not_fatal(monkeypatch, tmp_
     bad = tmp_path / "cookies.txt"
     bad.write_text('[{"domain": ".youtube.com", "name": "SID", "value": "x"}]')
     monkeypatch.setattr(youtube, "COOKIES_FILE", bad)
-    monkeypatch.setattr(youtube, "_cookies_checked", None)
     assert "cookiefile" not in youtube.youtube_opts({})
 
     row = "\t".join([".youtube.com", "TRUE", "/", "TRUE", "0", "SID", "x"])
     good = tmp_path / "good.txt"
     good.write_text("\ufeff# Netscape HTTP Cookie File\n" + row + "\n", encoding="utf-8")
     monkeypatch.setattr(youtube, "COOKIES_FILE", good)
-    assert youtube.youtube_opts({})["cookiefile"] == str(good)
+    assert youtube.youtube_opts({})["cookiefile"].read().splitlines()[-1] == row
 
     tabs_only = tmp_path / "tabs.txt"  # без заголовка, но строки в формате Netscape — yt-dlp такой примет
     tabs_only.write_text(row + "\n", encoding="utf-8")
     monkeypatch.setattr(youtube, "COOKIES_FILE", tabs_only)
-    assert youtube.youtube_opts({})["cookiefile"] == str(tabs_only)
+    assert youtube.youtube_opts({})["cookiefile"].read().splitlines()[-1] == row
 
 
 def test_age_gate_does_not_block_youtube_for_everyone(monkeypatch):
@@ -295,3 +294,44 @@ def test_bad_cookies_get_a_retry_without_them_before_other_clients(monkeypatch):
     assert names[:3] == ["parallel", "yt-dlp", "yt-dlp:nocookies"]
     monkeypatch.setattr(chain, "cookies_usable", lambda: False)
     assert "yt-dlp:nocookies" not in [name for name, _, _ in chain._strategies(YT, "audio", None, fallbacks=False)]
+
+
+@pytest.mark.parametrize(
+    "contents, state",
+    [
+        ("", "empty"),
+        ("# Netscape HTTP Cookie File\n", "invalid"),
+        (".youtube.com\tTRUE\t/\tTRUE\t123\tfixture\tx", "expired"),
+        ("youtube.com.example.org\tFALSE\t/\tTRUE\t0\tfixture\tx", "invalid"),
+        (".youtube.com\tFALSE\t/\tTRUE\t0\tfixture\tx", "invalid"),
+    ],
+)
+def test_unusable_file_does_not_break_anonymous_requests(monkeypatch, tmp_path, contents, state):
+    path = tmp_path / "cookies.txt"
+    monkeypatch.setattr(youtube, "COOKIES_FILE", path)
+    assert youtube.cookie_status() == "missing"
+    path.write_text(contents)
+    assert youtube.cookie_status() == state
+    assert not youtube.cookies_usable()
+    assert "cookiefile" not in youtube.youtube_opts({})
+
+
+def test_yt_dlp_does_not_overwrite_the_shared_cookie_file(monkeypatch, tmp_path):
+    path = tmp_path / "cookies.txt"
+    raw = (
+        "# Netscape HTTP Cookie File\n"
+        "#HttpOnly_.youtube.com\tTRUE\t/\tTRUE\t0\tfixture\tlocal-test\n"
+        ".example.com\tTRUE\t/\tTRUE\t0\tunrelated\tignored\n"
+        ".youtube.com\tTRUE\t/\tTRUE\t100\told\texpired\n"
+    )
+    path.write_text(raw)
+    monkeypatch.setattr(youtube, "COOKIES_FILE", path)
+    assert youtube.cookie_status() == "loaded"
+    with (
+        youtube.yt_dlp.YoutubeDL(youtube.youtube_opts({})) as first,
+        youtube.yt_dlp.YoutubeDL(youtube.youtube_opts({})) as second,
+    ):
+        assert [entry.name for entry in first.cookiejar] == ["fixture"]
+        first.cookiejar.clear()
+        assert [entry.name for entry in second.cookiejar] == ["fixture"]
+    assert path.read_text() == raw

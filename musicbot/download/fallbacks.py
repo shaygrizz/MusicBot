@@ -170,25 +170,34 @@ def _youtube_song(url: str) -> SearchResult | None:
     match = YT_ID_RE.search(url)
     if not match:
         return None
+    vid = match.group(1)
+    # get_song uses the player endpoint. Only ask for public metadata here.
+    if not youtube_block_left():
+        try:
+            items = get_ytm().get_watch_playlist(videoId=vid, limit=1).get("tracks") or []
+            track = next(t for t in items if t.get("videoId") == vid)
+            title = (track.get("title") or "").strip()
+            artist = ", ".join(a["name"] for a in track.get("artists") or [] if a.get("name"))
+            duration = 0
+            for part in (track.get("length") or "0").split(":"):
+                duration = duration * 60 + int(part)
+            if title and artist and duration:
+                return SearchResult(vid, title, artist, duration, url)
+        except Exception:
+            pass
     try:
-        if youtube_block_left():
-            # Public embed metadata only. Never call the player to identify a blocked link.
-            data = net.get_json(
-                "https://www.youtube.com/oembed?format=json&url=https%3A%2F%2Fwww.youtube.com%2Fwatch%3Fv%3D"
-                + match.group(1),
-                timeout=4,
-            )
-            details = {"title": data.get("title", ""), "author": data.get("author_name", "")}
-        else:
-            details = get_ytm().get_song(match.group(1)).get("videoDetails", {})
-        title = details.get("title", "").strip()
-        artist = details.get("author", "").removesuffix(" - Topic").strip()
+        data = net.get_json(
+            "https://www.youtube.com/oembed?format=json&url=https%3A%2F%2Fwww.youtube.com%2Fwatch%3Fv%3D" + vid,
+            timeout=4,
+        )
+        title = data.get("title", "").strip()
+        artist = data.get("author_name", "").removesuffix(" - Topic").strip()
         title = re.sub(r"(?i)\s*[\[(]official (?:music )?(?:video|audio)[\])]\s*$", "", title)
         parts = re.split(r"\s+[-–—]\s+", title, maxsplit=1)
         if len(parts) == 2:
             artist, title = parts
         if title and artist:
-            return SearchResult(match.group(1), title, artist, int(details.get("lengthSeconds") or 0), url)
+            return SearchResult(vid, title, artist, 0, url)
     except Exception:
         return None
     return None
@@ -266,6 +275,8 @@ def title_fallbacks(url: str, kind: str, meta: SearchResult | None):
                 def with_metadata(wd, run=run):
                     path, info = run(wd)
                     real = probe_duration(path)
+                    if not song.duration and real and real < 45:
+                        raise RuntimeError("не удалось подтвердить полную длину короткого фрагмента")
                     if song.duration and real and abs(song.duration - real) > 20:
                         raise RuntimeError("длительность не совпадает с роликом")
                     return path, {**info, "track": song.title, "artist": song.artist, "duration": real or song.duration}

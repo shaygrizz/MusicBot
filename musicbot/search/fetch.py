@@ -6,7 +6,7 @@ import re
 import time
 from dataclasses import dataclass, replace
 
-from .. import audiocache
+from .. import audiocache, telegram_cache
 from ..download import (
     TOO_BIG,
     Downloaded,
@@ -237,10 +237,60 @@ async def _load_audio(url: str, meta: SearchResult | None) -> Downloaded:
             hit.title, hit.artist = meta.title, meta.artist or hit.artist
         logging.info("аудио: диск, %.3f с", time.monotonic() - start)
         return hit
-    d = await _fetch_audio(url, meta)
+    d = await _recover_or_fetch(url, meta)
     await asyncio.to_thread(audiocache.put, [url, d.origin], d)
     logging.info("аудио: %s, %.2f с", d.source, time.monotonic() - start)
     return d
+
+
+RESTORE_HEAD_START = 0.25
+_late_downloads: set[asyncio.Task] = set()
+
+
+def _release_late(task: asyncio.Task) -> None:
+    _late_downloads.discard(task)
+    if not task.cancelled() and task.exception() is None and task.result() is not None:
+        task.result().cleanup()
+
+
+async def _recover_or_fetch(url: str, meta: SearchResult | None) -> Downloaded:
+    """If Telegram is slow during a player pause, start backups before its timeout."""
+    if not (youtube_block_left() and (is_youtube(url) or is_lazy(url))):
+        hit = await telegram_cache.restore(url, meta, DOWNLOAD_DIR)
+        return hit if hit is not None else await _fetch_audio(url, meta)
+
+    recovery = asyncio.create_task(telegram_cache.restore(url, meta, DOWNLOAD_DIR))
+    pending = {recovery}
+    try:
+        done, _ = await asyncio.wait(pending, timeout=RESTORE_HEAD_START)
+        if done:
+            pending.remove(recovery)
+            hit = recovery.result()
+            return hit if hit is not None else await _fetch_audio(url, meta)
+
+        providers = asyncio.create_task(_fetch_audio(url, meta))
+        pending.add(providers)
+        error = None
+        while pending:
+            done, _ = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+            for task in (recovery, providers):
+                if task not in done:
+                    continue
+                pending.remove(task)
+                try:
+                    hit = task.result()
+                except Exception as exc:
+                    error = exc
+                    continue
+                if hit is not None:
+                    return hit
+        raise error or RuntimeError(BLOCKED_MESSAGE)
+    finally:
+        # Cancelling asyncio.to_thread cannot stop a running download. Retain
+        # ownership of the task so its late file is always cleaned up.
+        for task in pending:
+            _late_downloads.add(task)
+            task.add_done_callback(_release_late)
 
 
 async def _fetch_audio(url: str, meta: SearchResult | None) -> "Downloaded":

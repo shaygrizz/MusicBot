@@ -6,6 +6,7 @@ import shutil
 import time
 import uuid
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
+from itertools import chain
 from pathlib import Path
 
 import yt_dlp
@@ -18,10 +19,10 @@ from .media import MAX_LEADING_SILENCE, fetch_thumb, fetch_thumb_bytes, leading_
 from .models import MAX_SIZE, Downloaded, SearchResult
 from .urls import resolve_short
 from .youtube import (
-    ALT_YT_CLIENTS,
     BLOCKED_MESSAGE,
     TOO_BIG,
     YT_PROXY,
+    cookie_status,
     cookies_usable,
     fast_audio,
     is_bot_block,
@@ -70,11 +71,6 @@ def _strategies(url: str, kind: str, meta: SearchResult | None, fallbacks: bool 
             # устаревшие куки дают «The page needs to be reloaded» и «Requested format is not available» у всех клиентов:
             # раньше других способов пробуем то же самое без куки, чтобы плохой cookies.txt не ломал скачивание
             yield "yt-dlp:nocookies", (lambda wd: ytdlp_run(url, kind, wd, meta, {"cookiefile": None})), True
-        for client in ALT_YT_CLIENTS:
-            extra = {"extractor_args": {"youtube": {"player_client": [client]}}}
-            if kind == "audio":
-                extra["format"] = "bestaudio/best"
-            yield f"yt-dlp:{client}", (lambda wd, extra=extra: ytdlp_run(url, kind, wd, meta, extra)), True
     elif not is_yt:
         yield "yt-dlp", (lambda wd: ytdlp_run(url, kind, wd, meta)), False
         if "tiktok.com" in url:
@@ -118,13 +114,20 @@ def _by_title(strategies, kind, meta, thumb_bytes):
     queue = [entry for entry in strategies if not metrics.cooldown("Backup · " + entry[0])]
     if not queue:
         raise RuntimeError("Резервные источники временно недоступны")
+    paused = bool(youtube_block_left())
+    if paused:
+        # On this host the first provider regularly returns 403. Start the two
+        # audio providers together instead of waiting for it to time out.
+        queue.sort(key=lambda entry: entry[0] not in {"soundcloud", "audius"})
     started = time.monotonic()
     try:
         while queue or pending:
-            if queue and len(pending) < 2:
+            while queue and len(pending) < 2:
                 name, run, _ = queue.pop(0)
                 job = _fallback_pool.submit(_attempt, run, kind, meta, thumb_bytes, True)
                 pending[job] = (name, time.monotonic())
+                if not paused:
+                    break
             delay = FALLBACK_DELAY if queue and len(pending) < 2 else None
             done, _ = wait(pending, timeout=delay, return_when=FIRST_COMPLETED)
             for job in list(pending):
@@ -159,6 +162,13 @@ def _download_sync(url: str, kind: str, meta: SearchResult | None = None, fallba
     if url == "title://":
         return _by_title(strategies, kind, meta, thumb_bytes)
     for name, run, uses_yt in strategies:
+        if not uses_yt and kind == "audio" and ("youtube.com" in url or "youtu.be" in url):
+            # Pasted links use the same bounded fallback queue as catalog tracks.
+            try:
+                return _by_title(chain([(name, run, uses_yt)], strategies), kind, meta, thumb_bytes)
+            except Exception as exc:
+                errors.append(str(exc))
+                break
         if uses_yt and (skip_youtube or youtube_block_left()):
             continue
         started = time.monotonic()
@@ -237,7 +247,7 @@ def init() -> None:
     logging.info(
         "yt-dlp %s, куки YouTube: %s, прокси: %s",
         yt_dlp.version.__version__,
-        "есть" if cookies_usable() else "нет",
+        cookie_status(),
         "да" if YT_PROXY else "нет",
     )
     shutil.rmtree(DOWNLOAD_DIR, ignore_errors=True)

@@ -1,5 +1,6 @@
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
@@ -136,3 +137,92 @@ def test_no_retry_during_a_single_download(monkeypatch, tmp_path):
     with pytest.raises(RuntimeError, match="429"):
         chain._download_sync(YT, "audio", fallbacks=False)
     assert fast.call_count == 1 and youtube.youtube_status()["reason"] == "HTTP 429"
+
+
+def test_stream_and_file_share_player_result_without_filesize(monkeypatch, tmp_path):
+    info = dict(
+        id="d5t9KOaHKPw", url="https://example.org/test", protocol="https", ext="m4a", formats=[{"format_id": "audio"}]
+    )
+    player = Mock()
+    player.extract_info.return_value = info
+
+    def process(data, download):
+        assert download and data == info
+        data["formats"].clear()
+        (tmp_path / "test.m4a").write_bytes(b"test")
+        return data
+
+    player.process_ie_result.side_effect = process
+    monkeypatch.setattr(youtube.yt_dlp, "YoutubeDL", lambda opts: nullcontext(player))
+    assert youtube.stream_source("https://youtu.be/d5t9KOaHKPw?si=test")[0] == info["url"]
+    with pytest.raises(RuntimeError, match="обычная загрузка"):
+        youtube.fast_audio(YT, tmp_path)
+    path, _ = youtube.ytdlp_run(YT, "audio", tmp_path, None)
+    assert path.read_bytes() == b"test"
+    player.extract_info.assert_called_once_with(YT, download=False)
+    assert info["formats"] and youtube.youtube_status()["received"] == 1
+    youtube.forget("https://music.youtube.com/watch?v=d5t9KOaHKPw")
+    assert youtube._cached_info(YT) is None
+
+
+def test_pasted_link_ignores_unrelated_queue_items(monkeypatch):
+    ytm = Mock()
+    ytm.get_watch_playlist.return_value = {
+        "tracks": [dict(videoId="differentID", title="Wrong", artists=[dict(name="Other")], length="3:00")]
+    }
+    monkeypatch.setattr(fallbacks, "get_ytm", lambda: ytm)
+    monkeypatch.setattr(fallbacks.net, "get_json", lambda *a, **kw: dict(title="Artist - Song (Official Video)"))
+    song = fallbacks._youtube_song(YT)
+    assert (song.artist, song.title) == ("Artist", "Song")
+    ytm.get_song.assert_not_called()
+
+
+def test_paused_link_rejects_preview_and_respects_provider_cooldown(monkeypatch, tmp_path):
+    youtube.block_youtube()
+    monkeypatch.setattr(chain, "DOWNLOAD_DIR", tmp_path)
+    monkeypatch.setattr(chain.metrics, "cooldown", lambda name: name == "Backup · hitmo")
+    monkeypatch.setattr(chain, "leading_silence", lambda path: 0)
+    monkeypatch.setattr(fallbacks.net, "get_json", lambda *a, **kw: dict(title="Artist - Song", author_name="Artist"))
+    monkeypatch.setattr(fallbacks, "_hitmo_by_title", lambda *a: pytest.fail("provider on cooldown"))
+    monkeypatch.setattr(fallbacks, "probe_duration", lambda path: 30 if path.stem == "preview" else 198)
+
+    def write(wd, name):
+        path = wd / name
+        path.write_bytes(b"test")
+        return path, {}
+
+    monkeypatch.setattr(fallbacks, "_soundcloud", lambda query, kind, wd, meta: write(wd, "preview.mp3"))
+    monkeypatch.setattr(fallbacks, "_audius_by_title", lambda meta, wd: write(wd, "track.mp3"))
+    monkeypatch.setattr(fallbacks, "_dydki", lambda *a: (_ for _ in ()).throw(RuntimeError("unavailable")))
+    d = chain._download_sync(YT, "audio")
+    assert (d.path.name, d.duration, d.artist, d.title) == ("track.mp3", 198, "Artist", "Song")
+    assert youtube.youtube_status()["received"] == 0
+    d.cleanup()
+
+
+def test_blocked_first_pair_starts_together_before_unavailable_hosts(monkeypatch, tmp_path, result):
+    youtube.block_youtube()
+    monkeypatch.setattr(chain, "DOWNLOAD_DIR", tmp_path)
+    monkeypatch.setattr(chain.metrics, "cooldown", lambda name: 0)
+    monkeypatch.setattr(chain, "leading_silence", lambda _: 0)
+    monkeypatch.setattr(chain, "probe_duration", lambda _: 180)
+    monkeypatch.setattr(chain, "FALLBACK_DELAY", 30)
+    ready = threading.Barrier(2, timeout=2)
+    calls = []
+
+    def provider(name):
+        def download(wd):
+            calls.append(name)
+            if name in ("hitmo", "dydki"):
+                raise RuntimeError("unavailable")
+            ready.wait()
+            path = wd / (name + ".mp3")
+            path.write_bytes(b"test")
+            return path, {"duration": 180}
+
+        return name, download, False
+
+    pairs = [provider(n) for n in ("hitmo", "soundcloud", "audius", "dydki")]
+    d = chain._by_title(pairs, "audio", result("Track", "Artist", 180), None)
+    assert sorted(calls) == ["audius", "soundcloud"]
+    d.cleanup()

@@ -149,3 +149,26 @@ async def test_block_changes_search_cache_and_waits_for_matching_alternate(monke
     out = await engine.search(q)
     assert out.results[0].source == "sc" and out.results[0].exact
     assert out.partial
+
+
+@pytest.mark.parametrize("stalled", ["artist", "catalog", "other"])
+async def test_exact_available_track_does_not_wait_for_unrelated_sources(stalled, monkeypatch, result):
+    slow = {"artist": engine.deezer_artist, "catalog": engine.yandex, "other": engine.archive.search}[stalled]
+
+    async def lookup(fn, *args):
+        if fn is slow:
+            await asyncio.Event().wait()
+        if fn is engine.itunes:
+            return [Canon("Test Artist", "Track", 180)]
+        if fn is engine.search_ytm_top:
+            return [result("Track", "Test Artist", 180, source="top")]
+        if fn is engine.search_soundcloud:
+            await asyncio.sleep(0.01)
+            return [result("Track", "Test Artist", 180, source="sc", url="https://example.org/audio")]
+        return []
+
+    monkeypatch.setattr(engine, "youtube_block_left", lambda: 120)
+    monkeypatch.setattr(engine, "safe_call", lookup)
+    monkeypatch.setattr(engine, "EARLY_EXIT", True)
+    out = await asyncio.wait_for(engine._search_impl("Test Artist Track", 8, False), timeout=0.5)
+    assert out.partial and out.results[0].exact and out.results[0].source == "sc"

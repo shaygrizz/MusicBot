@@ -1,6 +1,7 @@
-"""Скачивание с YouTube: прямая ссылка, параллельная загрузка кусками, запасные клиенты."""
+"""Скачивание с YouTube: прямая ссылка, параллельная загрузка кусками, повторное использование ссылок."""
 
 import asyncio
+import io
 import logging
 import os
 import re
@@ -9,6 +10,7 @@ import threading
 import time
 from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 from contextlib import contextmanager, nullcontext
+from copy import deepcopy
 from pathlib import Path
 
 import requests
@@ -16,6 +18,7 @@ import yt_dlp
 
 from .. import net, paths
 from .models import MAX_SIZE, SearchResult
+from .urls import audio_url
 
 PARALLEL_PARTS = 3
 
@@ -157,46 +160,69 @@ YT_AUDIO_FORMAT = (
 )
 
 
-COOKIES_FILE = paths.COOKIES  # необязательно: куки из браузера помогают против блокировок
+COOKIES_FILE = paths.COOKIES
 FORCE_IPV4 = os.getenv("YT_FORCE_IPV4", "1") != "0"
 
 
-_cookies_checked: tuple[tuple[str, float], bool] | None = None  # ((файл, время изменения), годится ли он)
+def _cookie_input() -> tuple[str, io.StringIO | None]:
+    """Give each yt-dlp instance its own cookie jar. Never write to the operator's file."""
+    try:
+        with COOKIES_FILE.open("rb") as source:
+            raw = source.read(1024 * 1024 + 1)
+        if len(raw) > 1024 * 1024:
+            return "oversized", None
+        lines = raw.decode("utf-8-sig").splitlines()
+    except FileNotFoundError:
+        return "missing", None
+    except (OSError, UnicodeError):
+        return "unreadable", None
+
+    rows = []
+    expired = False
+    now = time.time()
+    for line in lines:
+        line = line.removeprefix("#HttpOnly_")
+        if not line.strip() or line.startswith("#"):
+            continue
+        fields = line.split("\t")
+        if len(fields) != 7:
+            continue
+        domain, subdomains, path, secure, expires, name, value = fields
+        if not re.fullmatch(r"\.?(?:[a-z0-9-]+\.)*youtube\.com", domain, re.I):
+            continue
+        if subdomains != ("TRUE" if domain.startswith(".") else "FALSE") or secure not in {"TRUE", "FALSE"}:
+            continue
+        if not path.startswith("/") or not name or not value or "\x00" in line:
+            continue
+        if expires:
+            if not re.fullmatch(r"[0-9]{1,12}(?:\.[0-9]+)?", expires):
+                continue
+            until = int(expires.split(".")[0])
+            if until and until <= now:
+                expired = True
+                continue
+            fields[4] = str(until)
+        rows.append("\t".join(fields))
+    if not rows:
+        return ("expired" if expired else "empty" if not raw.strip() else "invalid"), None
+    return "loaded", io.StringIO("# Netscape HTTP Cookie File\n" + "\n".join(rows) + "\n")
 
 
 def cookies_usable() -> bool:
-    """cookies.txt есть и он в формате Netscape. Файл в другом формате (например, JSON из расширения браузера)
-    yt-dlp не принимает и роняет каждое скачивание; такой файл пропускаем и один раз пишем об этом в лог."""
-    global _cookies_checked
-    try:
-        stamp = (str(COOKIES_FILE), COOKIES_FILE.stat().st_mtime)
-    except OSError:
-        return False
-    if _cookies_checked and _cookies_checked[0] == stamp:
-        return _cookies_checked[1]
-    try:
-        head = COOKIES_FILE.read_text(encoding="utf-8", errors="replace")[:20000].lstrip("\ufeff")
-    except OSError:
-        head = ""
-    lines = [ln for ln in head.splitlines() if ln.strip()]
-    ok = bool(lines) and (
-        lines[0].startswith(("# Netscape HTTP Cookie File", "# HTTP Cookie File"))
-        or any(len(ln.split("\t")) == 7 for ln in lines if not ln.startswith("#"))
-    )
-    if not ok:
-        logging.warning(
-            "%s не в формате Netscape (нужна первая строка «# Netscape HTTP Cookie File»): работаем без куки",
-            COOKIES_FILE,
-        )
-    _cookies_checked = (stamp, ok)
-    return ok
+    return _cookie_input()[1] is not None
+
+
+def cookie_status() -> str:
+    """Format and expiry only. No cookie names, account details or claim of successful login."""
+    return _cookie_input()[0]
 
 
 def youtube_opts(opts: dict) -> dict:
     """Настройки среды для yt-dlp. Доступность конкретного ролика определяет YouTube."""
     out = dict(opts)
-    if cookies_usable():
-        out["cookiefile"] = str(COOKIES_FILE)
+    _, jar = _cookie_input()
+    if jar is not None:
+        out["cookiefile"] = jar
     if os.getenv("YTDLP_JS_RUNTIME"):  # в образе это Node.js
         out["js_runtimes"] = {os.environ["YTDLP_JS_RUNTIME"]: {}}
     if YT_PROXY:
@@ -222,6 +248,7 @@ _extracting: dict[str, Future] = {}
 
 
 def _yt_info(url: str) -> dict:
+    url = audio_url(url)
     # Прогрев, плеер и кнопка могут одновременно запросить одну прямую ссылку.
     with _info_lock:
         job = _extracting.get(url)
@@ -244,12 +271,19 @@ def _yt_info(url: str) -> dict:
             _extracting.pop(url)
 
 
+def _cached_info(url: str) -> dict | None:
+    with _info_lock:
+        hit = _info_cache.get(audio_url(url))
+    if hit and time.time() - hit[0] < INFO_TTL:
+        return hit[1]
+    return None
+
+
 def _extract_info(url: str) -> dict:
     if youtube_block_left():
         raise RuntimeError(BLOCKED_MESSAGE)
-    hit = _info_cache.get(url)
-    if hit and time.time() - hit[0] < INFO_TTL:
-        return hit[1]
+    if hit := _cached_info(url):
+        return hit
     opts = youtube_opts(
         {
             "quiet": True,
@@ -282,7 +316,8 @@ def stream_source(url: str) -> tuple[str, dict, str] | None:
 
 def forget(url: str) -> None:
     """Ссылка протухла (403): в следующий раз извлечём заново."""
-    _info_cache.pop(url, None)
+    with _info_lock:
+        _info_cache.pop(audio_url(url), None)
 
 
 async def warm(url: str) -> None:
@@ -337,10 +372,6 @@ def fast_audio(url: str, workdir: Path) -> tuple[Path, dict]:
     return raw, info
 
 
-# web_embedded добавлен ради возрастных ограничений; без PO-токена все запасные клиенты на обычном ролике отвечают
-# «format is not available», поэтому длинный список только удлинял бы путь ошибки
-ALT_YT_CLIENTS = ["tv", "web_embedded", "web_safari", "mweb", "ios"]
-
 TOO_BIG = "File exceeds 50 MB"
 
 
@@ -376,10 +407,23 @@ def ytdlp_run(
             opts["postprocessors"] = [{"key": "FFmpegThumbnailsConvertor", "format": "jpg", "when": "before_dl"}]
     opts.update(extra or {})
 
-    with player_request() if is_yt else nullcontext(), yt_dlp.YoutubeDL(opts) as ydl:
-        info = ydl.extract_info(url, download=True)
-        if "entries" in info:
-            info = info["entries"][0]
+    # A format without a known byte count cannot use ranges. yt-dlp can still
+    # download it from the existing result, without asking the player again.
+    cached = _cached_info(url) if is_yt and kind == "audio" and not extra else None
+    if cached and cached.get("url") and cached.get("formats"):
+        if youtube_block_left():
+            raise RuntimeError(BLOCKED_MESSAGE)
+        try:
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                info = ydl.process_ie_result(deepcopy(cached), download=True)
+        except Exception:
+            forget(url)
+            raise
+    else:
+        with player_request() if is_yt else nullcontext(), yt_dlp.YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(url, download=True)
+            if "entries" in info:
+                info = info["entries"][0]
     media = [
         p
         for p in workdir.iterdir()
