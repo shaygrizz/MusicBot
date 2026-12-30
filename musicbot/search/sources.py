@@ -2,25 +2,19 @@
 
 import asyncio
 import logging
-import time
 import urllib.parse
 import urllib.request
-from concurrent.futures import ThreadPoolExecutor
 
 import yt_dlp
 
-from .. import metrics
 from ..download import (
     SearchResult,
     get_ytm,
     search_ytdlp_sync,
     small_thumb,
 )
-from ..providers import archive, audius, hitmo
-from .text import catalog_language
+from ..providers import audius, hitmo
 
-# Зависший поиск не занимает потоки для чтения кэша и загрузки выбранного трека.
-_search_pool = ThreadPoolExecutor(20, thread_name_prefix="search")
 SOURCE_TIMEOUT = 8  # секунд на каждый источник, медленные отбрасываем
 
 MIN_FULL_TRACK = 45  # короче — почти наверняка 30-секундный отрывок
@@ -56,7 +50,7 @@ def _to_result(e: dict, tag: str) -> SearchResult | None:
 
 
 def search_ytm(q: str, filt: str, tag: str) -> list[SearchResult]:
-    items = get_ytm(catalog_language(q)).search(q, filter=filt, limit=8)
+    items = get_ytm().search(q, filter=filt, limit=8)
     return [r for r in (_to_result(e, tag) for e in items) if r]
 
 
@@ -153,18 +147,8 @@ def finished(t: "asyncio.Task"):
 
 
 async def safe_call(fn, *args):
-    name = "Source · " + (
-        "Internet Archive" if fn is archive.search else getattr(fn, "__name__", "provider").removeprefix("search_")
-    )
-    if metrics.cooldown(name):
-        return []
-    started = time.monotonic()
     try:
-        job = asyncio.get_running_loop().run_in_executor(_search_pool, fn, *args)
-        result = await asyncio.wait_for(job, SOURCE_TIMEOUT)
-        metrics.record(name, started, "ok" if result else "Empty")
-        return result
+        return await asyncio.wait_for(asyncio.to_thread(fn, *args), SOURCE_TIMEOUT)
     except Exception as e:
-        metrics.record(name, started, metrics.reason(e))
         logging.info("источник %s не ответил: %s", getattr(fn, "__name__", fn), str(e)[:80])
         return []

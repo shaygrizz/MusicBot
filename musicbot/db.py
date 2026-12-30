@@ -1,11 +1,9 @@
-import json
 import re
-import secrets
 import time
 
 import aiosqlite
 
-from . import metrics, paths
+from . import paths
 
 DB_PATH = str(paths.DB)
 
@@ -50,13 +48,6 @@ CREATE TABLE IF NOT EXISTS disliked (
     until INTEGER NOT NULL,
     PRIMARY KEY(user_id, artist)
 );
-CREATE TABLE IF NOT EXISTS button_state (
-    token TEXT PRIMARY KEY,
-    kind TEXT NOT NULL,
-    expires INTEGER NOT NULL,
-    payload TEXT NOT NULL
-);
-CREATE INDEX IF NOT EXISTS button_expiry ON button_state(expires);
 CREATE TABLE IF NOT EXISTS search_cache (
     key TEXT PRIMARY KEY,
     ts INTEGER,
@@ -91,10 +82,8 @@ def fav_key(artist: str, title: str) -> str:
 
 
 async def init_db() -> None:
-    from . import recordings
-
     async with aiosqlite.connect(DB_PATH) as db:
-        await db.executescript(SCHEMA + recordings.SCHEMA)
+        await db.executescript(SCHEMA)
         for table, column, ddl in MIGRATIONS:
             cur = await db.execute(f"PRAGMA table_info({table})")
             if column not in [row[1] for row in await cur.fetchall()]:
@@ -231,9 +220,6 @@ async def admin_overview(tz_minutes: int | None = None) -> dict:
             "auto": auto,
             "favorites": (await rows("SELECT COUNT(*) FROM favorites"))[0][0],
         }
-        quality = metrics.summary()
-        quality["cached"] = (await rows("SELECT COUNT(DISTINCT file_id) FROM cache WHERE key LIKE 'audio:%'"))[0][0]
-        quality["indexed"] = (await rows("SELECT COUNT(*) FROM recording_index"))[0][0]
         via = {
             "plays": _by_via(await rows("SELECT via, COUNT(*) FROM plays GROUP BY via")),
             "favorites": _by_via(await rows("SELECT via, COUNT(*) FROM favorites GROUP BY via")),
@@ -266,7 +252,6 @@ async def admin_overview(tz_minutes: int | None = None) -> dict:
         )
     return {
         "totals": totals,
-        "quality": quality,
         "via": via,
         "daily": sorted(daily.values(), key=lambda d: d["day"]),
         "users": users,
@@ -455,42 +440,12 @@ async def get_cached(key: str):
         return await cur.fetchone()
 
 
-async def cached_audio_urls(urls: list[str]) -> set[str]:
-    """Проверяем всю выдачу перед предзагрузкой за один запрос."""
-    if not urls:
-        return set()
-    params = [f"audio:{url}" for url in urls]
-    marks = ",".join("?" for _ in params)
+async def set_cached(key: str, file_id: str, title: str, artist: str, duration: int) -> None:
     async with aiosqlite.connect(DB_PATH) as db:
-        cur = await db.execute(f"SELECT key FROM cache WHERE key IN ({marks})", params)
-        return {key.removeprefix("audio:") for (key,) in await cur.fetchall()}
-
-
-async def invalidate_file(file_id: str, play_id: int | None = None) -> None:
-    """Telegram отклонил старый file_id. Отменяем запись этой неудачной отправки."""
-    async with aiosqlite.connect(DB_PATH) as db:
-        await db.execute(
-            "DELETE FROM recording_index WHERE 'audio:'||url IN (SELECT key FROM cache WHERE file_id=?)", (file_id,)
-        )
-        await db.execute("DELETE FROM cache WHERE file_id=?", (file_id,))
-        if play_id is not None:
-            await db.execute("DELETE FROM plays WHERE id=? AND source='cache'", (play_id,))
-        await db.commit()
-
-
-async def set_cached(key: str, file_id: str, title: str, artist: str, duration: int, *, recording=None) -> None:
-    async with aiosqlite.connect(DB_PATH) as db:
-        if key.startswith("audio:"):
-            await db.execute("DELETE FROM recording_index WHERE url=?", (key[6:],))
         await db.execute(
             "INSERT OR REPLACE INTO cache(key, file_id, title, artist, duration) VALUES (?,?,?,?,?)",
             (key, file_id, title, artist, duration),
         )
-        if recording:
-            await db.execute(
-                "INSERT INTO recording_index(url,label,artist_key,title_key,duration,isrc,cover) VALUES(?,?,?,?,?,?,?)",
-                recording,
-            )
         await db.commit()
 
 
@@ -711,52 +666,3 @@ async def user_stats(user_id: int) -> dict:
         "top_artists": top_artists,
         "top_tracks": top_tracks,
     }
-
-
-BUTTON_TTL = 7 * 24 * 3600
-
-
-async def save_buttons(kind: str, payloads: list) -> list[str]:
-    """Короткие токены Telegram. Весь список треков записываем одной транзакцией."""
-    now = int(time.time())
-    keys = [secrets.token_urlsafe(16) for _ in payloads]
-    async with aiosqlite.connect(DB_PATH) as db:
-        await db.execute("DELETE FROM button_state WHERE expires <= ?", (now,))
-        await db.executemany(
-            "INSERT INTO button_state(token, kind, expires, payload) VALUES (?, ?, ?, ?)",
-            [(key, kind, now + BUTTON_TTL, json.dumps(data, ensure_ascii=False)) for key, data in zip(keys, payloads)],
-        )
-        await db.commit()
-    return keys
-
-
-async def save_button(kind: str, payload) -> str:
-    return (await save_buttons(kind, [payload]))[0]
-
-
-async def get_button(kind: str, token: str):
-    async with aiosqlite.connect(DB_PATH) as db:
-        cur = await db.execute(
-            "SELECT payload FROM button_state WHERE token=? AND kind=? AND expires>?",
-            (token, kind, int(time.time())),
-        )
-        row = await cur.fetchone()
-    return json.loads(row[0]) if row else None
-
-
-async def delete_button(kind: str, token: str) -> None:
-    async with aiosqlite.connect(DB_PATH) as db:
-        await db.execute("DELETE FROM button_state WHERE token=? AND kind=?", (token, kind))
-        await db.commit()
-
-
-async def recently_offered(url: str) -> bool:
-    """Only warm a reviewed clip when its source was offered within the last day."""
-    cutoff = int(time.time()) + BUTTON_TTL - 86400
-    prefix = json.dumps([url])[:-1] + ","
-    async with aiosqlite.connect(DB_PATH) as conn:
-        cur = await conn.execute(
-            "SELECT 1 FROM button_state WHERE expires>? AND kind='track' AND instr(payload, ?)=1 LIMIT 1",
-            (cutoff, prefix),
-        )
-        return await cur.fetchone() is not None

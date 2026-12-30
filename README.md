@@ -52,18 +52,7 @@ Song recognition additionally needs `shazamio` (see `requirements-docker.txt`).
 | `PLAYLIST_BATCH` | Songs sent per tap from a playlist (default `10`) |
 | `PLAYLIST_MAX` | Most songs read from one playlist link (default `200`) |
 | `PLAYLIST_JOBS` | Playlists sent at the same time across all users (default `2`) |
-| `AUDIO_CACHE_MB` | Shared disk cache in MiB (default `1000`). Set to `0` to disable caching and automatic full-track prefetch in chat. |
 | `FAV_CACHE_MB` | Disk space for the favorites audio cache (default `1500`) |
-
-## Download behavior
-
-The bot reuses Telegram file IDs and local audio before contacting a source. Keep `DATA_DIR` on persistent storage so these caches and the seven-day button records survive deployments. Leave room for SQLite and temporary downloads.
-
-Simultaneous requests for the same track share a download in each bot process. When a title search needs a backup, the next source can start after 350 ms. Two sources at most compete for one track. An unavailable cover can add up to 250 ms after audio processing.
-
-Standard MP3 and M4A files that fit the bot's size limit keep their quality. Large audio files can be converted to MP3 at a lower bitrate, down to 64 kbps. If even that exceeds the budget, the bot reports a size error.
-
-Check the logs for `скачано способом` (source and elapsed time), `аудио: диск` (disk cache) and `отправка` (total time after callback acknowledgement). Source availability depends on the host and the track. A successful search does not guarantee a downloadable recording.
 
 ## Project layout
 
@@ -97,7 +86,7 @@ Tests run offline: catalog and source responses are faked, so they are fast and 
 
 A `Dockerfile` is included. The image bundles Python 3.12, Node.js (yt-dlp's JS runtime) and ffmpeg. The bot now runs on Bothost: mount persistent storage at `/data` and set `BOT_TOKEN` and the other variables (`DATA_DIR`, `WEBAPP_HOST`, `WEBAPP_PORT`, `WEBAPP_URL`, `ADMIN_USERS`, `SEARCH_FAST_DEADLINE`) in the host's settings.
 
-A YouTube verification challenge or HTTP 429 pauses player access for 2 minutes. Repeated refusals double the delay up to 30 minutes. The next user request tests recovery. The admin Search tab shows the last observed player state and the remaining pause. Metadata search, local files and other audio providers continue to work. A personal YouTube session is not required and may expose your account to restrictions.
+YouTube often blocks data-center IPs. If downloads fail with a "not a bot" error, place a `cookies.txt` exported from a logged-in browser in `DATA_DIR`.
 
 ## Disclaimer
 
@@ -106,30 +95,3 @@ A personal project. Some fallback sources are third-party aggregators that are n
 ## License
 
 [MIT](LICENSE)
-
-### Recognition and rare-track checks
-
-A matched recording immediately gets an audio button. The bot looks for a source in the background when prefetch is enabled. The full list of versions remains available on demand. A source may be unavailable even after a correct identification.
-
-The recognition worker processes up to three excerpts within a 24-second budget including queue time. On a first no-match it can try the older fingerprint generator in ShazamIO 0.8.1. Both generators use the same service. Up to two recognition jobs run at once. The last 128 successful audio fingerprints are cached in memory. When recognition fails, a title in the audio tags or a structured filename can trigger a clearly labelled text search. These searches send the artist and title to the configured providers.
-
-Run these from the project root after installation. Offline tests use synthetic search results. The live benchmark contacts external services only when explicitly selected.
-
-```bash
-pytest
-python -m tools.rare_music --list
-python -m tools.rare_music --live
-python -m tools.rare_music --live --deep --case kuunatic
-```
-
-For one case, add `--sample /path/to/clip.ogg` to check recognition or `--fetch` to test an authorized download in a temporary directory. The report separates metadata matches, rank, source, and file checks. Search latency excludes recognition, file transfer and Telegram. It exits with status 1 if any requested case misses. No bot token or paid account is required.
-
-### MusicBot 1.1
-
-- Exact catalog tracks sent through the bot can be found again by artist and title in SQLite. The index checks duration, preserves version names, and uses ISRC when supplied. Concurrent requests for one URL share the first Telegram upload. New forwards saved to favorites use an owner-specific key. Existing cache rows are retained and are not bulk-indexed.
-- An empty regular search triggers deep search. This includes Internet Archive audio marked CC0 or public domain. The downloader rechecks access, license, selected file and size before accepting a recording. The same upload and duration limits apply to all sources.
-- After normal recognition misses, clips from 5 to under 25 seconds can also be checked for 0.9× and 1.1× playback. The same 24-second overall budget applies.
-- The admin panel has a Search analytics tab. Search measures non-empty bot results, download measures retrieval when a button needs a file, and delivery measures successful audio sends through those buttons. Each series retains 500 outcomes in memory and resets on restart. Provider rows show results or accepted files, failures, and temporary pauses after repeated access errors. Set ADMIN_SEARCH_MISSES=1 only if the admin should see recent unsuccessful text queries.
-- Keep the existing persistent DATA_DIR and bot token. Startup creates the recording index and leaves user tables in place. GET /healthz reports the running version. No new dependencies are needed for the hosted Docker build.
-
-Run `python -m tools.rare_music --validate` for 1,000 offline query variants over 200 recordings. These tests assume a provider returned the intended candidate. They test filtering and ranking only. Run `python -m tools.rare_music --suite --live --limit 18` for a paced sample with actual providers. Match checking is deliberately strict and can miss alternate spellings.

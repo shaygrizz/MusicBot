@@ -5,10 +5,10 @@ import logging
 from collections.abc import Awaitable, Callable
 
 from aiogram import Bot
-from aiogram.exceptions import TelegramBadRequest, TelegramRetryAfter
+from aiogram.exceptions import TelegramRetryAfter
 from aiogram.types import FSInputFile, InlineKeyboardButton, InlineKeyboardMarkup
 
-from . import db, download, favcache, recordings, search, texts
+from . import db, download, favcache, search, texts
 
 SEND_TRIES = 4  # столько раз ждём, если Telegram просит притормозить (много песен подряд из кэша)
 BLOCK_WAIT_MAX = 150  # секунд: дольше блокировку YouTube не ждём (обычно она 2 минуты)
@@ -37,13 +37,11 @@ def source_key(item: dict) -> str:
     return item.get("url") or search.lazy_for(item["artist"], item["title"], item["duration"])
 
 
-async def _cached(item: dict, user_id: int) -> tuple | None:
+async def _cached(item: dict) -> tuple | None:
     """file_id уже отправленной песни. Пересланная из другого бота песня лежит под «ленивым» ключом."""
     keys = dict.fromkeys([source_key(item), search.lazy_for(item["artist"], item["title"], item["duration"])])
     for key in keys:
-        cached = await db.get_cached(f"private:{user_id}:{key}")
-        if not cached:
-            cached = await db.get_cached(f"audio:{key}")
+        cached = await db.get_cached(f"audio:{key}")
         if cached and item["duration"] and cached[3] and abs(cached[3] - item["duration"]) > 15:
             continue  # в кэше другая версия (не та длительность)
         if cached:
@@ -53,7 +51,7 @@ async def _cached(item: dict, user_id: int) -> tuple | None:
 
 async def prepare_favorite(user_id: int, fav: dict) -> dict:
     """Подготавливает песню к отправке. Порядок: кэш Telegram (мгновенно), файл на диске, и только потом загрузка."""
-    cached = await _cached(fav, user_id)
+    cached = await _cached(fav)
     d = None
     if not cached:
         _, path = await favcache.ensure(
@@ -65,7 +63,7 @@ async def prepare_favorite(user_id: int, fav: dict) -> dict:
 
 async def prepare_track(user_id: int, item: dict) -> dict:
     """Песня из плейлиста: кэш Telegram, иначе обычная загрузка (общий дисковый кэш, подбор версии, проверка длины)."""
-    cached = await _cached(item, user_id)
+    cached = await _cached(item)
     d = None
     if not cached:
         key = source_key(item)
@@ -79,7 +77,7 @@ async def prepare_track(user_id: int, item: dict) -> dict:
             # YouTube закрыл IP на пару минут («not a bot»), и песня не скачалась только поэтому: ждём, пока
             # блокировка пройдёт, и пробуем ещё раз. Песня остаётся на своём месте в чате, а не уходит в конец
             wait = download.youtube_block_left()
-            if not wait or wait + 2 > BLOCK_WAIT_MAX:
+            if not wait:
                 raise
             logging.info("YouTube временно закрыт: ждём %.0f с и пробуем %s - %s ещё раз (%s)", wait, meta.artist,
                          meta.title, str(e)[:80])  # fmt: skip
@@ -88,7 +86,7 @@ async def prepare_track(user_id: int, item: dict) -> dict:
     return {"lazy": source_key(item), "cover": item.get("cover") or "", "cached": cached, "d": d}
 
 
-async def send_audio(bot: Bot, chat_id: int, audio, **kwargs):
+async def _send_audio(bot: Bot, chat_id: int, audio, **kwargs):
     """Telegram ограничивает частоту сообщений: на «подождите N секунд» ждём и повторяем ту же песню."""
     for attempt in range(SEND_TRIES):
         try:
@@ -100,66 +98,38 @@ async def send_audio(bot: Bot, chat_id: int, audio, **kwargs):
             await asyncio.sleep(e.retry_after + 0.5)
 
 
-def invalid_file(exc: TelegramBadRequest) -> bool:
-    msg = exc.message.lower()
-    return any(
-        marker in msg
-        for marker in (
-            "wrong file identifier",
-            "wrong remote file",
-            "file_id_invalid",
-            "file reference expired",
-            "file_reference_expired",
-            "invalid file id",
-            "file identifier is not specified",
-        )
-    )
-
-
 async def deliver_favorite(bot: Bot, chat_id: int, user_id: int, prep: dict, via: str = "bot") -> None:
-    """Общий путь отправки аудио из поиска, избранного и плейлистов."""
     cached, d = prep["cached"], prep["d"]
-    url, cover = prep["lazy"], prep["cover"]
     try:
         if cached:
             file_id, title, artist, duration = cached
-            play_id = await db.log_play(user_id, title, artist, duration, "cache", url, "audio", cover, via=via)
-            try:
-                await send_audio(
-                    bot,
-                    chat_id,
-                    file_id,
-                    title=title,
-                    performer=artist,
-                    duration=duration,
-                    reply_markup=fav_keyboard(play_id, await db.fav_has(user_id, artist, title)),
-                )
-                return
-            except TelegramBadRequest as exc:
-                if not invalid_file(exc):
-                    raise
-                await db.invalidate_file(file_id, play_id)
-                logging.info("Telegram отклонил file_id, отправляем файл заново")
-                meta = prep.get("meta") or download.SearchResult("", title, artist, duration, url, cover)
-                d = await search.fetch_audio(url, meta)
-        play_id = await db.log_play(user_id, d.title, d.artist, d.duration, d.source, url, "audio", cover, via=via)
-        sent = await send_audio(
-            bot,
-            chat_id,
-            FSInputFile(d.path),
-            title=d.title,
-            performer=d.artist,
-            duration=d.duration,
-            thumbnail=FSInputFile(d.thumb) if d.thumb else None,
-            reply_markup=fav_keyboard(play_id, await db.fav_has(user_id, d.artist, d.title)),
-        )
-        try:
-            if d.source == "favorites":
-                await db.set_cached(f"private:{user_id}:{url}", sent.audio.file_id, d.title, d.artist, d.duration)
-            else:
-                await recordings.save(url, sent.audio.file_id, d, prep.get("meta"))
-        except Exception:
-            logging.exception("аудио отправлено, но file_id не сохранился")
+            play_id = await db.log_play(
+                user_id, title, artist, duration, "cache", prep["lazy"], "audio", prep["cover"], via=via
+            )
+            await _send_audio(
+                bot,
+                chat_id,
+                file_id,
+                title=title,
+                performer=artist,
+                duration=duration,
+                reply_markup=fav_keyboard(play_id, await db.fav_has(user_id, artist, title)),
+            )
+        else:
+            play_id = await db.log_play(
+                user_id, d.title, d.artist, d.duration, d.source, prep["lazy"], "audio", prep["cover"], via=via
+            )
+            sent = await _send_audio(
+                bot,
+                chat_id,
+                FSInputFile(d.path),
+                title=d.title,
+                performer=d.artist,
+                duration=d.duration,
+                thumbnail=FSInputFile(d.thumb) if d.thumb else None,
+                reply_markup=fav_keyboard(play_id, await db.fav_has(user_id, d.artist, d.title)),
+            )
+            await db.set_cached(f"audio:{prep['lazy']}", sent.audio.file_id, d.title, d.artist, d.duration)
     finally:
         if d:
             d.cleanup()

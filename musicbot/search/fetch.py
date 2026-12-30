@@ -3,22 +3,18 @@
 import asyncio
 import logging
 import re
-import time
-from dataclasses import dataclass, replace
+from dataclasses import replace
 
 from .. import audiocache
 from ..download import (
     TOO_BIG,
     Downloaded,
     SearchResult,
-    audio_url,
     download,
     probe_duration,
     youtube_block_left,
 )
-from ..download.youtube import BLOCKED_MESSAGE
 from ..paths import DOWNLOAD_DIR
-from ..providers import clips
 from ..textutil import BAD_VERSION_RE, core_title, flat, is_mix_cut, latin, norm, same_artist
 from .engine import search
 from .models import is_lazy
@@ -60,8 +56,6 @@ def reject_reason(meta: SearchResult, r: SearchResult, loose: bool = False) -> s
     want = norm(title)
     # «Vienna - Live at Nassau Coliseum…» в каталоге и «Vienna (Live at Nassau Coliseum…)» на YouTube — одна запись:
     # третье сравнение не выбрасывает скобки, поэтому версия должна совпасть целиком (Astronomyy Remix ≠ Blackbear Remix)
-    if BAD_VERSION_RE.search(title) and flat(title) not in flat(r.title):
-        return "другое название"
     if want and want not in norm(r.title) and latin(title) not in latin(r.title) and flat(title) not in flat(r.title):
         return "другое название"
     names = artist_names(meta.artist)
@@ -100,13 +94,10 @@ async def resolve(
     if len(norm(title)) >= MIN_TITLE_ONLY:
         queries.append(title)
     queries = list(dict.fromkeys(q.strip() for q in queries if q.strip()))
-    if not queries:
-        return []
     pool: dict[str, SearchResult] = {}
-    blocked = bool(youtube_block_left())
 
     def usable(r: SearchResult) -> bool:
-        return r.url not in exclude and not is_lazy(r.url) and not (blocked and is_youtube(r.url))
+        return r.url not in exclude and not is_lazy(r.url)
 
     def strict() -> list[SearchResult]:
         good = [r for r in pool.values() if reject_reason(meta, r) is None]
@@ -123,13 +114,10 @@ async def resolve(
             if usable(r):
                 pool.setdefault(r.url, r)
 
-    # Быстрый режим ищет прямые ссылки только на YouTube. Во время блокировки
-    # сразу используем все источники и не тратим время на повторные запросы к нему.
-    if not blocked:
-        for query in queries:
-            await collect(query, fast=True)
-            if good := strict():
-                return good
+    for query in queries:
+        await collect(query, fast=True)
+        if good := strict():
+            return good
     await collect(queries[0], fast=False)  # медленные источники: yt-dlp, SoundCloud
     if good := strict():
         return good
@@ -170,85 +158,21 @@ async def _wrong_length(d, meta: SearchResult) -> bool:
     return bool(real) and abs(real - meta.duration) > DURATION_GUARD
 
 
-@dataclass
-class _Flight:
-    task: asyncio.Task[Downloaded]
-    waiters: int = 0
-
-
-_inflight: dict[tuple, _Flight] = {}
-
-
-def _discard(task: asyncio.Task[Downloaded]) -> None:
-    if not task.cancelled() and task.exception() is None:
-        task.result().cleanup()
-
-
-async def fetch_audio(url: str, meta: SearchResult | None) -> Downloaded:
-    """Бот, плеер и плейлисты делят одну загрузку. Каждый получает свою рабочую папку."""
-    url = audio_url(url)
-    key = (url, meta.artist, meta.title, meta.duration) if meta else (url,)
-    flight = _inflight.get(key)
-    if flight is None:
-        flight = _Flight(asyncio.create_task(_load_audio(url, meta)))
-        _inflight[key] = flight
-    flight.waiters += 1
-
-    def release(claimed=False):
-        flight.waiters -= 1
-        if not flight.waiters:
-            _inflight.pop(key)
-            if not claimed:
-                flight.task.add_done_callback(_discard)
-
-    try:
-        d = await asyncio.shield(flight.task)
-    except BaseException:
-        release()
-        raise
-    if flight.waiters == 1:
-        release(claimed=True)
-        return d
-    # Пока копируется файл, исходная папка нужна даже при отмене этого запроса.
-    copy = asyncio.create_task(asyncio.to_thread(audiocache.clone, d, DOWNLOAD_DIR))
-    copy.add_done_callback(lambda _: release())
-    try:
-        return await asyncio.shield(copy)
-    except asyncio.CancelledError:
-        copy.add_done_callback(_discard)
-        raise
-
-
-async def _load_audio(url: str, meta: SearchResult | None) -> Downloaded:
-    start = time.monotonic()
+async def fetch_audio(url: str, meta: SearchResult | None) -> "Downloaded":
+    """Скачивает трек. Сначала смотрит общий дисковый кэш: песня, которую уже кто-то скачивал, отдаётся сразу."""
     hit = await asyncio.to_thread(audiocache.get, url, DOWNLOAD_DIR)
-    if (
-        hit
-        and meta
-        and meta.duration
-        and hit.duration
-        and abs(meta.duration - hit.duration) > DURATION_GUARD
-        and not is_mix_cut(meta.title)
-    ):
-        hit.cleanup()
-        hit = None
     if hit is not None:
         if meta and meta.title:
             hit.title, hit.artist = meta.title, meta.artist or hit.artist
-        logging.info("аудио: диск, %.3f с", time.monotonic() - start)
         return hit
     d = await _fetch_audio(url, meta)
     await asyncio.to_thread(audiocache.put, [url, d.origin], d)
-    logging.info("аудио: %s, %.2f с", d.source, time.monotonic() - start)
     return d
 
 
 async def _fetch_audio(url: str, meta: SearchResult | None) -> "Downloaded":
     """Не получилось по выбранной ссылке — пробует другие версии того же трека,
     и только потом запасные источники (SoundCloud, dydki). Ссылка без метаданных качается как есть."""
-    if url in clips.PAGES:
-        # Never pass a different edit to the generic song resolver or store it under the album URL.
-        return await download(url, "audio", clips.PAGES[url].track(), fallbacks=False)
     if meta is None or not meta.title:
         return await download(url, "audio", meta)
     if is_mix_cut(meta.title):
@@ -272,11 +196,14 @@ async def _fetch_audio(url: str, meta: SearchResult | None) -> "Downloaded":
             )
         )
     first_round = True
+    youtube_skipped = False
     while True:
         for cand in candidates:
             tried.add(cand.url)
             if is_youtube(cand.url) and youtube_block_left():
-                last = RuntimeError(BLOCKED_MESSAGE)
+                # YouTube закрыл IP: ссылка с него сейчас не скачается, не тратим на неё время — идём к запасным источникам
+                youtube_skipped = True
+                last = RuntimeError("YouTube временно пропущен (недавняя блокировка IP)")
                 continue
             try:
                 d = await download(cand.url, "audio", cand if cand.url != url else meta, fallbacks=False)
@@ -301,12 +228,7 @@ async def _fetch_audio(url: str, meta: SearchResult | None) -> "Downloaded":
         first_round = False
         if youtube_block_left():
             break  # другие версии нашлись бы тоже на YouTube; запасные источники ищут по названию сами
-        try:
-            candidates = await resolve(meta, tried, 3)
-        except Exception as exc:
-            last = exc
-            logging.info("подбор версий не удался, пробуем по названию: %s", str(exc)[:120])
-            break
+        candidates = await resolve(meta, tried, 3)
         if not candidates:
             break
     fallback_error: Exception | None = None
@@ -319,19 +241,17 @@ async def _fetch_audio(url: str, meta: SearchResult | None) -> "Downloaded":
         return d
     except Exception as e:
         fallback_error = e
-    # Direct third-party links may still work. Never override the YouTube pause.
-    final = []
-    if youtube_block_left() and (is_lazy(url) or is_youtube(url)):
-        if last is None:
-            last = RuntimeError(BLOCKED_MESSAGE)
+    # блокировка могла уже пройти или касаться не всех запросов: один последний раз пробуем сам YouTube.
+    # Песня из каталога (lazy) ссылки ещё не имеет — находим её версии на YouTube только теперь
+    final: list[str] = [url] if youtube_skipped and not is_lazy(url) else []
+    if not final and is_lazy(url) and youtube_block_left():
         try:
-            matches = await resolve(meta, tried, 3)
-            final = [c.url for c in matches if not is_youtube(c.url) and c.url not in tried and not c.loose]
+            final = [c.url for c in await resolve(meta, tried, 2) if is_youtube(c.url)]
         except Exception as e:
-            logging.info("другие площадки недоступны: %s", str(e)[:100])
+            logging.info("последняя попытка: версии не найдены: %s", str(e)[:100])
     for link in final[:2]:
         try:
-            d = await download(link, "audio", meta, fallbacks=False)
+            d = await download(link, "audio", meta, fallbacks=False, ignore_block=True)
             if not await _wrong_length(d, meta):
                 d.title, d.artist = meta.title, meta.artist or d.artist
                 d.origin = link

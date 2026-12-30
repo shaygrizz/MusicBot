@@ -7,29 +7,22 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from difflib import SequenceMatcher
 
-from ..textutil import BAD_VERSION_RE, flat, norm
+from ..textutil import BAD_VERSION_RE, norm
 from .http import get_json
 from .models import Canon
-from .text import STOPWORDS, catalog_language
+from .text import STOPWORDS
 
 
 def deezer(q: str, n: int = 5) -> list[Canon]:
     data = get_json(f"https://api.deezer.com/search?limit={n}&q=" + urllib.parse.quote(q))
     return [
-        Canon(
-            x["artist"]["name"],
-            x["title"],
-            int(x.get("duration") or 0),
-            (x.get("album") or {}).get("cover_big", ""),
-            isrc=x.get("isrc") or "",
-        )
+        Canon(x["artist"]["name"], x["title"], int(x.get("duration") or 0), (x.get("album") or {}).get("cover_big", ""))
         for x in data.get("data", [])
     ]
 
 
 def itunes(q: str, n: int = 5) -> list[Canon]:
-    region = {"ja": "&country=JP&lang=ja_jp", "ko": "&country=KR", "zh_TW": "&country=HK"}.get(catalog_language(q), "")
-    data = get_json(f"https://itunes.apple.com/search?entity=song&limit={n}{region}&term=" + urllib.parse.quote(q))
+    data = get_json(f"https://itunes.apple.com/search?entity=song&limit={n}&term=" + urllib.parse.quote(q))
     return [
         Canon(
             x["artistName"],
@@ -212,29 +205,6 @@ def yandex(q: str, n: int = 5) -> list[Canon]:
     return [c for c in out if c.artist and c.title]
 
 
-def _one_edit(a: str, b: str) -> bool:
-    """One insertion, deletion or substitution, only with the other field matched."""
-    if len(a) > len(b):
-        a, b = b, a
-    if len(b) < 4 or len(b) - len(a) > 1:
-        return False
-    i = next((i for i, (x, y) in enumerate(zip(a, b)) if x != y), len(a))
-    return a[i + int(len(a) == len(b)) :] == b[i + 1 :]
-
-
-def _near_pair(c: Canon, tokens: list[str]) -> bool:
-    from .text import query_tokens
-
-    artist, title = query_tokens(c.artist), query_tokens(c.title)
-    if not artist or not title or len(tokens) != len(artist) + len(title):
-        return False
-    for target in (artist + title, title + artist):
-        different = [(a, b) for a, b in zip(tokens, target) if a != b]
-        if len(different) == 1 and _one_edit(*different[0]):
-            return True
-    return False
-
-
 def canon_relevant(c: Canon, tokens: list[str]) -> bool:
     """Запись каталога годится, если слова запроса, не вошедшие в имя исполнителя, есть в названии.
     Так «tame impala loser» не тянет за собой другие песни Tame Impala."""
@@ -251,13 +221,13 @@ def canon_relevant(c: Canon, tokens: list[str]) -> bool:
         return t in title_n or (len(t) >= 4 and any(SequenceMatcher(None, t, w).ratio() >= 0.8 for w in words if w))
 
     hit = sum(1 for t in meaningful if in_title(t))
-    return hit / len(meaningful) >= 0.7 or _near_pair(c, tokens)
+    return hit / len(meaningful) >= 0.7
 
 
 def dedupe_canons(parts: list[list[Canon]]) -> list[Canon]:
     out: list[Canon] = []
     for part in parts:
         for c in part:
-            if not any(flat(c.title) == flat(k.title) and norm(c.artist) == norm(k.artist) for k in out):
+            if not any(norm(c.title) == norm(k.title) and norm(c.artist) == norm(k.artist) for k in out):
                 out.append(c)
     return out

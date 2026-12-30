@@ -9,11 +9,9 @@ import shutil
 import time
 import urllib.parse
 import uuid
-from dataclasses import asdict
 
 from aiogram import BaseMiddleware, Bot, Dispatcher, F, Router
 from aiogram.enums import ParseMode
-from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import Command, CommandObject, CommandStart
 from aiogram.types import (
     BotCommand,
@@ -28,25 +26,8 @@ from aiogram.types import (
     WebAppInfo,
 )
 
-from . import (
-    audio_tags,
-    audiocache,
-    db,
-    download,
-    favcache,
-    favorites,
-    metrics,
-    paths,
-    playlist_bot,
-    recognize,
-    recordings,
-    restore,
-    search,
-    texts,
-    tunnel,
-)
+from . import db, download, favcache, favorites, paths, playlist_bot, recognize, restore, search, texts, tunnel
 from .access import ALLOWED, allowed
-from .providers import clips
 from .web import app as webapp
 
 TOKEN = os.getenv("BOT_TOKEN", "")
@@ -77,58 +58,58 @@ class LangMiddleware(BaseMiddleware):
         return await handler(event, data)
 
 
-# Готовые треки остаются в общем кэше. Отдельные копии на десять минут не нужны.
-_prefetching: dict[str, asyncio.Task] = {}
+# короткие токены для callback_data (лимит 64 байта) -> (url, метаданные из поиска)
+pending: dict[str, tuple[str, download.SearchResult | None]] = {}
+deep_queries: dict[str, str] = {}  # токен кнопки «Искать глубже» -> очищенный запрос
+# токен кнопки «Все версии» -> (исполнитель, название, токен «Искать глубже», остальные ряды кнопок под списком)
+all_versions: dict[str, tuple[str, str, str | None, list[list[InlineKeyboardButton]]]] = {}
+# предзагрузка: url -> (время старта, задача скачивания аудио)
+prefetch: dict[str, tuple[float, asyncio.Task]] = {}
 PREFETCH_TOP = 2
+PREFETCH_TTL = 600  # секунд, дальше файл считаем ненужным
 
 
-async def _prefetch(r: download.SearchResult) -> None:
+def _drop_prefetch(url: str) -> None:
+    item = prefetch.pop(url, None)
+    if item:
+        task = item[1]
+        if task.done() and not task.cancelled() and task.exception() is None:
+            task.result().cleanup()
+        else:
+            task.add_done_callback(
+                lambda t: t.result().cleanup() if not t.cancelled() and t.exception() is None else None
+            )
+
+
+async def warm_lazy(r: download.SearchResult) -> None:
+    """Песня из каталога: заранее находим скачиваемую версию и достаём ссылку на звук.
+    К моменту нажатия остаётся только сама загрузка."""
     try:
-        if not await asyncio.to_thread(audiocache.path_for, r.url):
-            d = await search.fetch_audio(r.url, r)
-            d.cleanup()
-    except Exception as exc:
-        logging.info("предзагрузка не удалась: %s", str(exc)[:120])
-
-
-async def _schedule_prefetch(results: list[download.SearchResult]) -> None:
-    # Search alone should never launch a batch of player requests. Only prefetch the first
-    # directly playable result from another source. User selections still share in-flight work.
-    if not results or len(_prefetching) >= PREFETCH_TOP:
-        return
-    r = results[0]
-    if r.url.startswith("lazy://") or "youtube.com" in r.url or "youtu.be" in r.url:
-        return
-    try:
-        cached = await db.cached_audio_urls([r.url])
+        cands = await search.resolve(r)
+        if cands:
+            await download.warm(cands[0].url)
     except Exception:
-        logging.exception("не удалось проверить кэш перед предзагрузкой")
-        return
-    if r.url in cached or r.url in _prefetching or len(_prefetching) >= PREFETCH_TOP:
-        return
-    task = _prefetching[r.url] = asyncio.create_task(_prefetch(r))
-    task.add_done_callback(lambda _: _prefetching.pop(r.url, None))
-
-
-async def warm_recent_clip():
-    """Warm at most one recently requested alternative without delaying polling."""
-    if audiocache.MAX_BYTES <= 0:
-        return
-    try:
-        for clip in clips.CATALOG:
-            if await db.recently_offered(f"https://www.youtube.com/watch?v={clip.youtube_id}"):
-                await _schedule_prefetch([clip.track()])
-                break
-    except Exception:
-        logging.exception("Не удалось проверить недавние клипы")
+        pass
 
 
 def start_prefetch(results: list[download.SearchResult]) -> None:
-    if results and audiocache.MAX_BYTES > 0:
-        clip = clips.alternative(results[0], results[0].url)
-        if clip:
-            results = [clip.track()]
-        favcache.spawn(_schedule_prefetch(results[:8]))
+    now = time.time()
+    for url in [u for u, (ts, _) in prefetch.items() if now - ts > PREFETCH_TTL]:
+        _drop_prefetch(url)
+    lazy = [x for x in results if x.url.startswith("lazy://")]  # песни из каталога: источник ещё не выбран
+    playable = [r for r in results if not r.url.startswith("lazy://")]
+    # первую песню выдачи качаем целиком заранее, даже если она из каталога: чаще всего нажимают именно её
+    full = playable[:PREFETCH_TOP] if playable and (not lazy or results[0] is playable[0]) else lazy[:1] + playable[:1]
+    if download.youtube_block_left():
+        # YouTube закрыл IP: полная предзагрузка ушла бы в запасные сайты (по две песни на каждый поиск) вхолостую
+        full = [r for r in full if not r.url.startswith("lazy://") and "youtu" not in r.url]
+    for r in full:
+        if r.url not in prefetch:
+            prefetch[r.url] = (now, asyncio.create_task(search.fetch_audio(r.url, r)))
+    for r in [x for x in lazy if x not in full][:3]:  # остальным из каталога находим источник и ссылку на звук
+        asyncio.create_task(warm_lazy(r))
+    for r in playable[PREFETCH_TOP : PREFETCH_TOP + 4]:  # остальным заранее достаём ссылку на звук (экономит 2–3 с)
+        asyncio.create_task(download.warm(r.url))
 
 
 def fmt_dur(sec: int) -> str:
@@ -137,12 +118,12 @@ def fmt_dur(sec: int) -> str:
     return f"{h}:{m:02d}:{s:02d}" if h else f"{m}:{s:02d}"
 
 
-async def load_track(key: str) -> tuple[str, download.SearchResult | None] | None:
-    entry = await db.get_button("track", key)
-    if not entry:
-        return None
-    url, meta = entry
-    return url, download.SearchResult(**meta) if meta else None
+def remember(url: str, meta: download.SearchResult | None = None) -> str:
+    key = uuid.uuid4().hex[:10]
+    pending[key] = (url, meta)
+    if len(pending) > 10000:  # полный список версий — до 40 кнопок за поиск
+        pending.pop(next(iter(pending)))
+    return key
 
 
 def decode_start_payload(payload: str) -> str | None:
@@ -162,14 +143,6 @@ async def start(m: Message, command: CommandObject):
     if not allowed(m.from_user.id):
         return
     await db.touch_user(m.from_user.id, m.from_user.full_name)
-    for clip in clips.CATALOG:
-        if command.args == "clip_" + clip.youtube_id:
-            start_prefetch([clip.track()])
-            await m.answer(
-                f"{clip.artist} — {clip.title}",
-                reply_markup=InlineKeyboardMarkup(inline_keyboard=[[await _clip_button(clip)]]),
-            )
-            return
     query = decode_start_payload(command.args or "")
     if query:
         await run_search(m, query)
@@ -462,72 +435,48 @@ async def on_favplay(cb: CallbackQuery, bot: Bot):
         await cb.message.answer(texts.say("fav_more", n=len(favs) - next_offset), reply_markup=kb)
 
 
-async def show_match(status, rec: recognize.Recognized, extra_rows=None):
-    """Доступ к аудио сразу. Источник подбирается стандартным загрузчиком, версии — по кнопке."""
-    track = download.SearchResult(
-        id="recognized",
-        title=rec.title,
-        artist=rec.artist,
-        duration=0,
-        url=search.lazy_for(rec.artist, rec.title),
-        thumb_url=rec.cover,
-        source="top",
-    )
-    deep = await db.save_button("deep", f"{rec.artist} {rec.title}".strip())
-    all_key = await remember_all(rec.artist, rec.title, deep, extra_rows)
-    await status.edit_text(
-        texts.say("match_audio", song=html.escape(f"{rec.artist} — {rec.title}" if rec.artist else rec.title)),
-        parse_mode=ParseMode.HTML,
-        reply_markup=await results_keyboard([track], deep, all_key=all_key, extra_rows=extra_rows),
-    )
-    start_prefetch([track])
-
-
-@router.message(
-    F.voice
-    | F.audio
-    | F.video
-    | F.video_note
-    | F.document.mime_type.startswith("audio/")
-    | F.document.file_name.lower().endswith((".ogg", ".opus", ".flac", ".mp3", ".wav", ".m4a", ".aac"))
-)
+@router.message(F.voice | F.audio | F.video | F.video_note | F.document.mime_type.startswith("audio/"))
 async def on_media(m: Message, bot: Bot):
+    """Прислали музыку (голосовое, аудио, видео, кружок): узнаём песню и ищем её версии."""
     if not allowed(m.from_user.id):
         return
     await db.touch_user(m.from_user.id, m.from_user.full_name)
     media = m.voice or m.audio or m.video or m.video_note or m.document
-    oversized = media.file_size and media.file_size > 20 * 1024 * 1024
-    if oversized:
-        if hint := audio_tags.hint(media, None):
-            await run_search(m, " ".join(hint).strip(), from_tags=True)
-        else:
-            await m.answer(texts.say("input_too_big"))
+    if media.file_size and media.file_size > 20 * 1024 * 1024:  # лимит Telegram на скачивание файлов ботом
+        await m.answer(texts.say("input_too_big"))
         return
     status = await m.answer(texts.say("recognizing"))
     workdir = paths.DOWNLOAD_DIR / f"in_{uuid.uuid4().hex[:8]}"
     workdir.mkdir(parents=True, exist_ok=True)
-    src = workdir / "input"
-    rec = None
-    failed = False
-    started = time.monotonic()
     try:
-        try:
-            await bot.download(media, destination=src)
-            rec = await recognize.recognize(src)
-        except Exception:
-            failed = True
-            logging.exception("recognition failed")
-        if not rec:
-            hint = await asyncio.to_thread(audio_tags.hint, media, src)
+        src = workdir / "input"
+        await bot.download(media, destination=src)
+        rec = await recognize.recognize(src)
+    except Exception:
+        logging.exception("recognition failed")
+        await status.edit_text(texts.say("recognize_error"))
+        return
     finally:
         shutil.rmtree(workdir, ignore_errors=True)
-    metrics.record("Recognition", started, "ok" if rec else "Error" if failed else "No match")
-    if rec:
-        await show_match(status, rec)
-    elif hint:
-        await run_search(m, " ".join(hint).strip(), status, from_tags=True)
-    else:
-        await status.edit_text(texts.say("recognize_error" if failed else "not_recognized"))
+    if not rec:
+        await status.edit_text(texts.say("not_recognized"))
+        return
+    fields = {"artist": html.escape(rec.artist), "title": html.escape(rec.title)}
+    try:
+        outcome = await search.versions(rec.artist, rec.title)
+    except Exception:
+        logging.exception("versions search failed")
+        await status.edit_text(texts.say("search_error"))
+        return
+    if not outcome.results:
+        await status.edit_text(texts.say("versions_none", **fields), parse_mode=ParseMode.HTML)
+        return
+    await status.edit_text(
+        texts.say("recognized", **fields),
+        parse_mode=ParseMode.HTML,
+        reply_markup=results_keyboard(outcome.results, all_key=remember_all(rec.artist, rec.title, None, None)),
+    )
+    start_prefetch(outcome.results)
 
 
 @router.message(F.text)
@@ -541,8 +490,8 @@ async def on_text(m: Message):
         if is_music_video(url):
             await run_link_music(m, url)
             return
-        kb = await link_keyboard(url)
-        whole = await playlist_bot.whole_playlist_button(url)  # песня из плейлиста: можно взять и весь список
+        kb = link_keyboard(url)
+        whole = playlist_bot.whole_playlist_button(url)  # песня из плейлиста: можно взять и весь список
         if whole:
             kb.inline_keyboard.append([whole])
         await m.answer(texts.say("ask_link"), reply_markup=kb)
@@ -557,15 +506,13 @@ def is_music_video(url: str) -> bool:
     return any(h in host for h in ("tiktok.com", "tt.site", "instagram.com"))
 
 
-async def link_keyboard(url: str) -> InlineKeyboardMarkup:
+def link_keyboard(url: str) -> InlineKeyboardMarkup:
     """Скачать ссылку как есть: звук из ролика или само видео."""
-    return InlineKeyboardMarkup(inline_keyboard=await link_buttons(url, find_song=True))
+    return InlineKeyboardMarkup(inline_keyboard=link_buttons(url, find_song=True))
 
 
-async def link_buttons(
-    url: str, audio_label: str | None = None, find_song: bool = False
-) -> list[list[InlineKeyboardButton]]:
-    key = await db.save_button("track", [url, None])
+def link_buttons(url: str, audio_label: str | None = None, find_song: bool = False) -> list[list[InlineKeyboardButton]]:
+    key = remember(url)
     rows = [
         [
             InlineKeyboardButton(text=audio_label or texts.say("btn_audio"), callback_data=f"dl:a:{key}"),
@@ -591,9 +538,12 @@ async def full_versions(artist: str, title: str):
     return await search.versions(artist, title, limit=40, per_kind=3, full=True)
 
 
-async def remember_all(artist: str, title: str, deep_key: str | None, extra_rows: list | None) -> str:
-    rows = [[btn.model_dump(exclude_none=True) for btn in row] for row in extra_rows or []]
-    return await db.save_button("allv", [artist, title, deep_key, rows])
+def remember_all(artist: str, title: str, deep_key: str | None, extra_rows: list | None) -> str:
+    key = uuid.uuid4().hex[:10]
+    all_versions[key] = (artist, title, deep_key, extra_rows or [])
+    if len(all_versions) > 500:
+        all_versions.pop(next(iter(all_versions)))
+    return key
 
 
 @router.callback_query(F.data == "noop")
@@ -607,12 +557,11 @@ async def on_all_versions(cb: CallbackQuery):
     if not allowed(cb.from_user.id):
         await cb.answer()
         return
-    entry = await db.get_button("allv", cb.data.split(":", 1)[1])
+    entry = all_versions.get(cb.data.split(":", 1)[1])
     if not entry:
         await cb.answer(texts.say("expired"), show_alert=True)
         return
-    artist, title, deep_key, saved_rows = entry
-    extra_rows = [[InlineKeyboardButton(**btn) for btn in row] for row in saved_rows]
+    artist, title, deep_key, extra_rows = entry
     await cb.answer()
     saved = None
     try:
@@ -627,7 +576,7 @@ async def on_all_versions(cb: CallbackQuery):
         if not outcome.results:
             raise LookupError("no versions")
         await cb.message.edit_reply_markup(
-            reply_markup=await results_keyboard(outcome.results, deep_key, extra_rows=extra_rows)
+            reply_markup=results_keyboard(outcome.results, deep_key, extra_rows=extra_rows)
         )
     except Exception:
         logging.exception("all versions failed")
@@ -645,7 +594,7 @@ async def on_find_song(cb: CallbackQuery):
     if not allowed(cb.from_user.id):
         await cb.answer()
         return
-    entry = await load_track(cb.data.split(":", 1)[1])
+    entry = pending.get(cb.data.split(":", 1)[1])
     if not entry:
         await cb.answer(texts.say("expired"), show_alert=True)
         return
@@ -681,7 +630,7 @@ async def on_find_song(cb: CallbackQuery):
     await status.edit_text(
         texts.say("versions_found" if guessed else "recognized", **fields),
         parse_mode=ParseMode.HTML,
-        reply_markup=await results_keyboard(outcome.results),
+        reply_markup=results_keyboard(outcome.results),
     )
     start_prefetch(outcome.results)
 
@@ -699,34 +648,45 @@ async def run_link_music(m: Message, url: str):
             d.cleanup()
     except Exception:
         logging.exception("link recognition failed")
-    raw = await link_buttons(url, texts.say("btn_original_sound"))
+    raw = link_buttons(url, texts.say("btn_original_sound"))
     if not rec:
         await status.edit_text(texts.say("link_not_recognized"), reply_markup=InlineKeyboardMarkup(inline_keyboard=raw))
         return
-    await show_match(status, rec, raw)
-
-
-async def run_search(m: Message, text: str, wait=None, *, from_tags=False):
-    wait = wait or await m.answer(texts.say("searching"))
-    started = time.monotonic()
+    fields = {"artist": html.escape(rec.artist), "title": html.escape(rec.title)}
     try:
-        outcome = await recordings.quick(text) or await search.search(text)
-        if not outcome.results:
-            await wait.edit_text(texts.say("deep_searching"))
-            outcome = await search.search(text, deep=True)
-    except Exception as exc:
-        metrics.record("Search", started, metrics.reason(exc), "" if from_tags else text)
+        outcome = await search.versions(rec.artist, rec.title)
+    except Exception:
+        logging.exception("versions search failed")
+        outcome = None
+    if not outcome or not outcome.results:
+        await status.edit_text(
+            texts.say("versions_none", **fields),
+            parse_mode=ParseMode.HTML,
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=raw),
+        )
+        return
+    await status.edit_text(
+        texts.say("recognized", **fields),
+        parse_mode=ParseMode.HTML,
+        reply_markup=results_keyboard(
+            outcome.results, extra_rows=raw, all_key=remember_all(rec.artist, rec.title, None, raw)
+        ),
+    )
+    start_prefetch(outcome.results)
+
+
+async def run_search(m: Message, text: str):
+    wait = await m.answer(texts.say("searching"))
+    try:
+        outcome = await search.search(text)
+    except Exception:
         logging.exception("search failed")
         await wait.edit_text(texts.say("search_error"))
         return
     results = outcome.results
-    clip = clips.for_query(text)
-    if clip and not any(clips.alternative(r, r.url) == clip or r.url == clip.page for r in results):
-        results = [clip.track(), *results]
-    metrics.record("Search", started, "ok" if results else "Empty", "" if from_tags else text)
-    deep_key = await db.save_button("deep", outcome.query or text)
+    deep_key = remember_query(outcome.query or text)
     if not results:
-        deep_kb = await results_keyboard([], deep_key)
+        deep_kb = results_keyboard([], deep_key)
         if outcome.hint:
             await wait.edit_text(texts.say("catalog_hint", hint=outcome.hint), reply_markup=deep_kb)
         else:
@@ -735,26 +695,37 @@ async def run_search(m: Message, text: str, wait=None, *, from_tags=False):
     is_artist = outcome.kind == "artist"
     header, parse_mode = (texts.say("artist_found", artist=outcome.artist) if is_artist else texts.say("found")), None
     all_key = None
-    if not is_artist and (results[0].verified or results[0].exact):
+    if not is_artist and results[0].verified:
+        # песня найдена: сначала показываем все её версии (оригинал, ремиксы, live, slowed, sped up, каверы…)
         first = results[0]
-        all_key = await remember_all(first.artist, first.title, deep_key, None)
-    if from_tags:
-        header = texts.say("tag_guess", query=text)
-    start_prefetch(results)
+        await wait.edit_text(texts.say("searching_versions"))
+        try:
+            vers = await search.versions(first.artist, first.title)
+        except Exception:
+            logging.exception("versions search failed")
+            vers = None
+        if vers and len(vers.results) >= 2:
+            results = vers.results
+            header = texts.say("versions_found", title=html.escape(first.title), artist=html.escape(first.artist))
+            parse_mode = ParseMode.HTML
+            all_key = remember_all(first.artist, first.title, deep_key, None)
     await wait.edit_text(
         header,
         parse_mode=parse_mode,
-        reply_markup=await results_keyboard(results, deep_key, more=is_artist, all_key=all_key),
+        reply_markup=results_keyboard(results, deep_key, more=is_artist, all_key=all_key),
     )
+    start_prefetch(results)
 
 
-async def _clip_button(clip: clips.Clip):
-    track = clip.track()
-    key = await db.save_button("track", [track.url, asdict(track)])
-    return InlineKeyboardButton(text=texts.say("clip_audio", time=fmt_dur(track.duration)), callback_data=f"dl:a:{key}")
+def remember_query(q: str) -> str:
+    key = uuid.uuid4().hex[:10]
+    deep_queries[key] = q
+    if len(deep_queries) > 500:
+        deep_queries.pop(next(iter(deep_queries)))
+    return key
 
 
-async def results_keyboard(
+def results_keyboard(
     results: list[download.SearchResult],
     deep_key: str | None = None,
     more: bool = False,
@@ -762,19 +733,14 @@ async def results_keyboard(
     all_key: str | None = None,
 ) -> InlineKeyboardMarkup:
     rows = []
-    keys = await db.save_buttons("track", [[r.url, asdict(r)] for r in results]) if results else []
-    offered = {r.url for r in results}
-    for r, key in zip(results, keys):
+    for r in results:
+        key = remember(r.url, r)
         who = f"{r.artist[:20]} — " if r.artist else ""
         tag = f"{r.label}: " if r.label and r.label != "Original" else ""
         label = f"{search.ICONS.get(r.source, '🎵')} {tag}{who}{r.title}"[:50]
         if r.duration:
             label += f" · {fmt_dur(r.duration)}"
         rows.append([InlineKeyboardButton(text=label, callback_data=f"dl:a:{key}")])
-        clip = clips.alternative(r, r.url)
-        if clip and clip.page not in offered:
-            offered.add(clip.page)
-            rows.append([await _clip_button(clip)])
     if all_key:
         rows.append([InlineKeyboardButton(text=texts.say("btn_all_versions"), callback_data=f"allv:{all_key}")])
     if deep_key:
@@ -789,25 +755,22 @@ async def on_deep(cb: CallbackQuery):
     if not allowed(cb.from_user.id):
         await cb.answer()
         return
-    query = await db.get_button("deep", cb.data.split(":", 1)[1])
+    query = deep_queries.get(cb.data.split(":", 1)[1])
     if not query:
         await cb.answer(texts.say("expired"), show_alert=True)
         return
     await cb.answer()
     await cb.message.edit_text(texts.say("deep_searching"))
-    started = time.monotonic()
     try:
         outcome = await search.search(query, deep=True)
-        metrics.record("Deep search", started, "ok" if outcome.results else "Empty")
-    except Exception as exc:
-        metrics.record("Deep search", started, metrics.reason(exc))
+    except Exception:
         logging.exception("deep search failed")
         await cb.message.edit_text(texts.say("search_error"))
         return
     if not outcome.results:
         await cb.message.edit_text(texts.say("deep_nothing"))
         return
-    await cb.message.edit_text(texts.say("deep_found"), reply_markup=await results_keyboard(outcome.results))
+    await cb.message.edit_text(texts.say("deep_found"), reply_markup=results_keyboard(outcome.results))
     start_prefetch(outcome.results)
 
 
@@ -847,161 +810,85 @@ async def on_favorite(cb: CallbackQuery):
         pass  # сообщение могло быть удалено или кнопка не изменилась
 
 
-# First upload publishes the Telegram file ID before concurrent callers check the cache.
-_uploads: dict[str, asyncio.Event] = {}
-
-
 @router.callback_query(F.data.startswith("dl:"))
 async def on_download(cb: CallbackQuery, bot: Bot):
     if not allowed(cb.from_user.id):
         await cb.answer()
         return
     _, k, key = cb.data.split(":", 2)
-    entry = await load_track(key)
+    entry = pending.get(key)
     if not entry:
         await cb.answer(texts.say("expired"), show_alert=True)
         return
     url, meta = entry
     kind = "audio" if k == "a" else "video"
-    if kind == "audio":
-        url = download.audio_url(url)
     await cb.answer(texts.say("downloading_short"))
-    start = time.monotonic()
-    if kind == "audio":
-        pending = _uploads.get(url)
-        if pending:
-            await pending.wait()
-        else:
-            ready = _uploads[url] = asyncio.Event()
-            try:
-                return await _deliver_button(cb, bot, url, meta, kind, start)
-            finally:
-                _uploads.pop(url, None)
-                ready.set()
-    await _deliver_button(cb, bot, url, meta, kind, start)
+    status = await cb.message.answer(texts.say("downloading"))
 
-
-async def _deliver_button(cb, bot, url, meta, kind, start):
-    status = None
-    phase = "Lookup"
     cache_key = f"{kind}:{url}"
-    uid, chat = cb.from_user.id, cb.message.chat.id
-    cover = meta.thumb_url if meta else ""
+    cached = await db.get_cached(cache_key)
+    if cached and meta and meta.duration and cached[3] and abs(cached[3] - meta.duration) > 15:
+        cached = None  # в кэше другая версия (не та длительность) — качаем заново
     try:
-        cached = await db.get_cached(cache_key)
-        if cached and meta and meta.duration and cached[3] and abs(cached[3] - meta.duration) > 15:
-            cached = None
-        if kind == "audio":
-            cached = cached or await recordings.lookup(meta)
-            d = None
-            if not cached:
-                # Короткая загрузка с диска не требует двух лишних запросов к Telegram.
-                phase = "Download"
-                task = asyncio.create_task(search.fetch_audio(url, meta))
-                try:
-                    done, _ = await asyncio.wait([task], timeout=0.7)
-                    if not done:
-                        try:
-                            status = await cb.message.answer(texts.say("downloading"))
-                        except Exception:
-                            logging.info("не удалось отправить индикатор загрузки")
-                    d = await task
-                    metrics.record("Download", start)
-                except asyncio.CancelledError:
-                    task.add_done_callback(_cleanup_cancelled)
-                    raise
-            phase = "Telegram"
-            await favorites.deliver_favorite(
-                bot,
-                chat,
-                uid,
-                {
-                    "lazy": url,
-                    "cover": cover,
-                    "cached": cached,
-                    "d": d,
-                    "meta": meta,
-                },
-            )
-        else:
-            if not cached:
-                status = await cb.message.answer(texts.say("downloading"))
-            await _deliver_video(bot, chat, uid, url, meta, cached)
-        if kind == "audio":
-            metrics.record("Delivery", start)
-            if cached:
-                metrics.record("Telegram cache", start)
-        logging.info("отправка %s: %.2f с, file_id в кэше: %s", kind, time.monotonic() - start, bool(cached))
-    except Exception as e:
-        if kind == "audio":
-            metrics.record("Delivery", start, phase + " · " + metrics.reason(e))
-            if phase == "Download":
-                metrics.record("Download", start, metrics.reason(e))
-        logging.exception("download failed")
-        message = texts.say("too_big" if "50 MB" in str(e) else "dl_fail")
-        keyboard = None
-        if phase == "Download" and "50 MB" not in str(e):
-            if clip := clips.alternative(meta, url):
-                message = texts.say("clip_available")
-                keyboard = InlineKeyboardMarkup(inline_keyboard=[[await _clip_button(clip)]])
-            elif url in clips.PAGES:
-                message = texts.say("clip_failed")
-                keyboard = InlineKeyboardMarkup(
-                    inline_keyboard=[[InlineKeyboardButton(text=texts.say("clip_open"), url=url)]]
+        cover = meta.thumb_url if meta else ""
+        if cached:
+            file_id, title, artist, duration = cached
+            play_id = await db.log_play(cb.from_user.id, title, artist, duration, "cache", url, kind, cover, via="bot")
+            if kind == "audio":
+                await bot.send_audio(
+                    cb.message.chat.id,
+                    file_id,
+                    title=title,
+                    performer=artist,
+                    duration=duration,
+                    reply_markup=fav_keyboard(play_id, await db.fav_has(cb.from_user.id, artist, title)),
                 )
-            elif metrics.reason(e) == "YouTube unavailable" or (
-                download.youtube_block_left()
-                and ("youtube.com" in url or "youtu.be" in url or url.startswith("lazy://"))
-            ):
-                message = texts.say("dl_source_unavailable")
-                if webapp.YT_WATCH_RE.fullmatch(url):
-                    keyboard = InlineKeyboardMarkup(
-                        inline_keyboard=[[InlineKeyboardButton(text=texts.say("yt_open"), url=url)]]
+            else:
+                await bot.send_video(cb.message.chat.id, file_id, duration=duration)
+        else:
+            if kind == "audio" and url in prefetch:
+                try:
+                    d = await prefetch.pop(url)[1]  # уже скачано или досасывается
+                except Exception as e:  # заранее не вышло — пробуем ещё раз, сейчас
+                    logging.info("предзагрузка не удалась (%s), качаем заново: %s", url[:80], str(e)[:120])
+                    d = await search.fetch_audio(url, meta)
+            elif kind == "audio":
+                d = await search.fetch_audio(url, meta)  # при сбое сам пробует другие версии и запасные источники
+            else:
+                d = await download.download(url, kind, meta)
+            try:
+                thumb = FSInputFile(d.thumb) if d.thumb else None
+                play_id = await db.log_play(
+                    cb.from_user.id, d.title, d.artist, d.duration, d.source, url, kind, cover, via="bot"
+                )
+                if kind == "audio":
+                    sent = await bot.send_audio(
+                        cb.message.chat.id,
+                        FSInputFile(d.path),
+                        title=d.title,
+                        performer=d.artist,
+                        duration=d.duration,
+                        thumbnail=thumb,
+                        reply_markup=fav_keyboard(play_id, await db.fav_has(cb.from_user.id, d.artist, d.title)),
                     )
-        if status:
-            await status.edit_text(message, reply_markup=keyboard)
-        else:
-            await cb.message.answer(message, reply_markup=keyboard)
-        return
-    if status:
-        try:
-            await status.delete()
-        except Exception:
-            logging.info("не удалось удалить индикатор загрузки")
-
-
-def _cleanup_cancelled(task):
-    if not task.cancelled() and task.exception() is None:
-        task.result().cleanup()
-
-
-async def _deliver_video(bot, chat, uid, url, meta, cached):
-    cover = meta.thumb_url if meta else ""
-    if cached:
-        file_id, title, artist, duration = cached
-        try:
-            await bot.send_video(chat, file_id, duration=duration)
-        except TelegramBadRequest as exc:
-            if not favorites.invalid_file(exc):
-                raise
-            await db.invalidate_file(file_id)
-        else:
-            await db.log_play(uid, title, artist, duration, "cache", url, "video", cover, via="bot")
-            return
-    d = await download.download(url, "video", meta)
-    try:
-        sent = await bot.send_video(
-            chat,
-            FSInputFile(d.path),
-            caption=d.title[:200],
-            duration=d.duration,
-            thumbnail=FSInputFile(d.thumb) if d.thumb else None,
-            supports_streaming=True,
-        )
-        await db.log_play(uid, d.title, d.artist, d.duration, d.source, url, "video", cover, via="bot")
-        await db.set_cached(f"video:{url}", sent.video.file_id, d.title, d.artist, d.duration)
-    finally:
-        d.cleanup()
+                    file_id = sent.audio.file_id
+                else:
+                    sent = await bot.send_video(
+                        cb.message.chat.id,
+                        FSInputFile(d.path),
+                        caption=d.title[:200],
+                        duration=d.duration,
+                        thumbnail=thumb,
+                        supports_streaming=True,
+                    )
+                    file_id = sent.video.file_id
+                await db.set_cached(cache_key, file_id, d.title, d.artist, d.duration)
+            finally:
+                d.cleanup()
+        await status.delete()
+    except Exception as e:
+        logging.exception("download failed")
+        await status.edit_text(texts.say("too_big" if "50 MB" in str(e) else "dl_fail"))
 
 
 async def set_menu_button(bot: Bot, chat_id: int | None = None) -> None:
@@ -1070,7 +957,6 @@ async def main():
     except Exception:
         logging.exception("не удалось обновить описание бота")
     runner, tunnel_proc = await setup_webapp(bot, me.username)
-    favcache.spawn(warm_recent_clip())
     try:
         await dp.start_polling(bot)
     finally:

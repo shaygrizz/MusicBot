@@ -4,44 +4,14 @@
 import asyncio
 import json
 import sys
-from urllib.request import getproxies, proxy_bypass
 
-from aiohttp import ClientError
-
-
-async def identify(shazam, path: str, proxy: str | None, retry: bool):
-    kwargs = {"proxy": proxy} if proxy else {}
-    modern = getattr(shazam, "recognize", None)
-    if not modern:
-        return await shazam.recognize_song(path, **kwargs)
-    result = await modern(path, **kwargs)
-    # Старый генератор отпечатка на части коротких записей находит трек, пропущенный новым.
-    alternate = getattr(shazam, "recognize_song", None)
-    if (
-        retry
-        and alternate
-        and isinstance(result, dict)
-        and not any(result.get(key) for key in ("track", "error", "errors"))
-    ):
-        return await alternate(path, **kwargs)
-    return result
+from shazamio import Shazam
 
 
 async def main(path: str) -> None:
-    from shazamio import Shazam
-    from shazamio.exceptions import FailedDecodeJson
-
     shazam = Shazam()
-    # aiohttp игнорирует системный HTTPS_PROXY по умолчанию.
-    proxy = None if proxy_bypass("amp.shazam.com") else getproxies().get("https")
-    try:
-        result = await identify(shazam, path, proxy, "--alternate" in sys.argv)
-    except (ClientError, TimeoutError, FailedDecodeJson, json.JSONDecodeError) as e:
-        print(json.dumps({"error": type(e).__name__}))
-        return
-    if not isinstance(result, dict) or result.get("error") or result.get("errors"):
-        print(json.dumps({"error": "Shazam API error"}))
-        return
+    call = getattr(shazam, "recognize", None) or shazam.recognize_song  # название метода менялось между версиями
+    result = await call(path)
     track = (result or {}).get("track") or {}
     print(
         json.dumps(
@@ -56,5 +26,4 @@ async def main(path: str) -> None:
     )
 
 
-if __name__ == "__main__":
-    asyncio.run(main(sys.argv[1]))
+asyncio.run(main(sys.argv[1]))

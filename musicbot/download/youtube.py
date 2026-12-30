@@ -3,32 +3,26 @@
 import asyncio
 import logging
 import os
-import re
 import subprocess
 import threading
 import time
-from concurrent.futures import Future, ThreadPoolExecutor, as_completed
-from contextlib import contextmanager, nullcontext
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-import requests
 import yt_dlp
 
 from .. import net, paths
 from .models import MAX_SIZE, SearchResult
 
-PARALLEL_PARTS = 3
+PARALLEL_PARTS = 6
 
-# Only a player challenge or rate limit pauses downloads. A single 403 can be an expired media URL.
-YT_BLOCK_TTL = 120
-MAX_PAUSE = 1800
-_state_lock = threading.Lock()
+# YouTube закрыл IP сервера («not a bot»): ненадолго отключаем его для всех, чтобы не бить по закрытому адресу
+YT_BLOCK_TTL = 120  # секунд
 _blocked_until = 0.0
-_failures = 0
-_probing = False
-_reason = ""
-_accepted = 0
-_pauses = 0
+
+# блокировка всего IP: только этот признак. «Sign in to confirm your age» — возрастное ограничение одного ролика,
+# оно IP не закрывает; а «Requested format is not available» лечится другим клиентом YouTube
+BOT_BLOCK_MARKERS = ("not a bot",)
 
 # ролик закрыт правообладателем, страной или удалён: другие «клиенты» YouTube не помогут, но сам YouTube не блокирует
 UNAVAILABLE_MARKERS = (
@@ -41,111 +35,43 @@ UNAVAILABLE_MARKERS = (
     "has been terminated",
 )
 
-BLOCKED_MESSAGE = "YouTube временно пропущен после отказа сервиса"
+BLOCKED_MESSAGE = "YouTube временно пропущен (недавняя блокировка IP)"
 
 # необязательный прокси для всего трафика YouTube (в том числе скачивания по прямой ссылке: она привязана к IP)
 YT_PROXY = os.getenv("YT_PROXY", "").strip()
 
 
-def block_youtube(seconds: float = YT_BLOCK_TTL, *, reason="Verification") -> None:
-    global _blocked_until, _failures, _reason, _pauses
-    with _state_lock:
-        now = time.time()
-        if now < _blocked_until:
-            return  # same failure reported by multiple layers or concurrent callers
-        _failures = min(5, _failures + 1)
-        pause = min(MAX_PAUSE, seconds * 2 ** (_failures - 1))
-        _blocked_until = now + pause
-        _reason = reason
-        _pauses += 1
-    logging.warning("YouTube: %s, пауза загрузок на %d с", reason, pause)
+def block_youtube(seconds: float = YT_BLOCK_TTL) -> None:
+    global _blocked_until
+    _blocked_until = time.time() + seconds
 
 
 def youtube_block_left() -> float:
+    """Сколько секунд ещё пропускаем YouTube после блокировки IP («not a bot»); 0 — не пропускаем."""
     return max(0.0, _blocked_until - time.time())
 
 
-def youtube_status():
-    with _state_lock:
-        return {
-            "pause": round(youtube_block_left()),
-            "reason": _reason,
-            "pauses": _pauses,
-            "received": _accepted,
-            "probing": _probing,
-            "pending": bool(_failures),
-        }
-
-
 def is_bot_block(message: str) -> bool:
-    return "not a bot" in message.lower() or bool(
-        re.search(r"(?i)\b(?:http(?: error)?[: ]+429|too many requests)\b", message)
-    )
-
-
-def note_refusal(message: str):
-    block_youtube(reason="Verification" if "not a bot" in message.lower() else "HTTP 429")
-
-
-@contextmanager
-def player_request():
-    """Only one real request may test recovery. Never schedule synthetic probes."""
-    global _failures, _reason, _probing, _accepted
-    if youtube_block_left():
-        raise RuntimeError(BLOCKED_MESSAGE)
-    with _extract_slots:
-        with _state_lock:
-            if youtube_block_left() or _probing:
-                raise RuntimeError(BLOCKED_MESSAGE)
-            probe = bool(_failures)
-            _probing = probe
-            epoch = _pauses
-        try:
-            yield
-        except Exception as exc:
-            if is_bot_block(str(exc)):
-                note_refusal(str(exc))
-            raise
-        else:
-            with _state_lock:
-                _accepted += 1
-                if epoch == _pauses:
-                    _failures = 0
-                    _reason = ""
-                    if probe:
-                        logging.info("YouTube: доступ к плееру восстановлен")
-        finally:
-            if probe:
-                with _state_lock:
-                    _probing = False
+    return any(mk in message for mk in BOT_BLOCK_MARKERS)
 
 
 def is_unavailable(message: str) -> bool:
     return any(mk in message for mk in UNAVAILABLE_MARKERS)
 
 
-_range_pool = ThreadPoolExecutor(12, thread_name_prefix="audio-range")
-
-
-def _fetch_range(url: str, headers: dict, a: int, b: int, size: int) -> bytes:
-    """Проверяем границы до чтения тела: сервер может отдать весь файл на каждый запрос."""
+def _fetch_range(url: str, headers: dict, a: int, b: int) -> bytes:
+    """Один кусок файла; при сбое сети повторяем с нарастающей паузой (идея из TelegramMusicBot)."""
+    last: Exception | None = None
     proxies = {"http": YT_PROXY, "https": YT_PROXY} if YT_PROXY else None
-    request_headers = {**headers, "Range": f"bytes={a}-{b}", "Accept-Encoding": "identity"}
     for attempt in range(3):
         try:
-            with net.session.get(url, headers=request_headers, timeout=(5, 12), proxies=proxies, stream=True) as r:
-                r.raise_for_status()
-                if r.status_code != 206 or r.headers.get("Content-Range") != f"bytes {a}-{b}/{size}":
-                    raise RuntimeError("сервер не подтвердил диапазон байтов")
-                data = r.content
-                if len(data) != b - a + 1:
-                    raise requests.ConnectionError("неполный фрагмент")
-                return data
-        except requests.RequestException as exc:
-            if attempt == 2 or (exc.response is not None and exc.response.status_code < 500):
-                code = f"HTTP {exc.response.status_code}" if exc.response is not None else type(exc).__name__
-                raise RuntimeError(f"ошибка загрузки фрагмента: {code}") from None
-            time.sleep(0.25 * 2**attempt)
+            r = net.session.get(url, headers={**headers, "Range": f"bytes={a}-{b}"}, timeout=30, proxies=proxies)
+            r.raise_for_status()
+            return r.content
+        except Exception as e:
+            last = e
+            time.sleep(0.4 * 2**attempt)
+    raise last  # type: ignore[misc]
 
 
 # Качество звука из YouTube: AUDIO_QUALITY=fast в .env даёт файлы примерно в 2-3 раза меньше (AAC около 48 кбит/с),
@@ -193,7 +119,9 @@ def cookies_usable() -> bool:
 
 
 def youtube_opts(opts: dict) -> dict:
-    """Настройки среды для yt-dlp. Доступность конкретного ролика определяет YouTube."""
+    """Общее для всех обращений к YouTube: куки (если положены в DATA_DIR), JS-движок для разбора страницы
+    и IPv4. Без этого YouTube чаще отвечает «Sign in to confirm you're not a bot»: подсетям IPv6 дата-центров
+    он доверяет меньше, а без JS-движка запросы выглядят не как у браузера."""
     out = dict(opts)
     if cookies_usable():
         out["cookiefile"] = str(COOKIES_FILE)
@@ -214,60 +142,34 @@ INFO_TTL = 3 * 3600
 
 
 # прогрев и предзагрузка запрашивают ссылки пачками; без ограничения YouTube быстрее решит, что мы бот, и закроет IP
-_extract_slots = threading.BoundedSemaphore(max(1, int(os.getenv("YT_EXTRACT_PARALLEL", "1"))))
-
-
-_info_lock = threading.Lock()
-_extracting: dict[str, Future] = {}
+_extract_slots = threading.BoundedSemaphore(int(os.getenv("YT_EXTRACT_PARALLEL", "3")))
 
 
 def _yt_info(url: str) -> dict:
-    # Прогрев, плеер и кнопка могут одновременно запросить одну прямую ссылку.
-    with _info_lock:
-        job = _extracting.get(url)
-        if job is None:
-            _extracting[url] = job = Future()
-            owner = True
-        else:
-            owner = False
-    if not owner:
-        return job.result()
-    try:
-        info = _extract_info(url)
-        job.set_result(info)
-        return info
-    except BaseException as exc:
-        job.set_exception(exc)
-        raise
-    finally:
-        with _info_lock:
-            _extracting.pop(url)
-
-
-def _extract_info(url: str) -> dict:
-    if youtube_block_left():
-        raise RuntimeError(BLOCKED_MESSAGE)
     hit = _info_cache.get(url)
     if hit and time.time() - hit[0] < INFO_TTL:
         return hit[1]
+    if youtube_block_left():
+        raise RuntimeError(BLOCKED_MESSAGE)
     opts = youtube_opts(
-        {
-            "quiet": True,
-            "no_warnings": True,
-            "noplaylist": True,
-            "socket_timeout": 12,
-            "format": YT_AUDIO_FORMAT,
-            "extractor_retries": 0,
-        }
+        {"quiet": True, "no_warnings": True, "noplaylist": True, "socket_timeout": 12, "format": YT_AUDIO_FORMAT}
     )
-    with player_request(), yt_dlp.YoutubeDL(opts) as ydl:
-        info = ydl.extract_info(url, download=False)
+    with _extract_slots:
+        hit = _info_cache.get(url)  # пока ждали очереди, ссылку мог достать другой поток
+        if hit and time.time() - hit[0] < INFO_TTL:
+            return hit[1]
+        try:
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                info = ydl.extract_info(url, download=False)
+        except Exception as e:
+            if is_bot_block(str(e)):
+                block_youtube()  # прогрев и предзагрузка тоже узнают о блокировке и перестают бить по закрытому IP
+            raise
     if "entries" in info:
         info = info["entries"][0]
-    with _info_lock:
-        if len(_info_cache) >= 300:
-            _info_cache.pop(next(iter(_info_cache)), None)
-        _info_cache[url] = (time.time(), info)
+    if len(_info_cache) > 300:
+        _info_cache.pop(next(iter(_info_cache)))
+    _info_cache[url] = (time.time(), info)
     return info
 
 
@@ -302,35 +204,27 @@ def fast_audio(url: str, workdir: Path) -> tuple[Path, dict]:
     YouTube ограничивает скорость одного соединения."""
     info = _yt_info(url)
     direct = info.get("url")
-    # filesize_approx может обрезать конец песни. Для потока без точной длины используем обычный yt-dlp.
-    size = info.get("filesize")
-    if not direct or not size or size > MAX_SIZE * 4 or info.get("protocol") not in ("https", "http"):
+    size = info.get("filesize") or info.get("filesize_approx")
+    if not direct or not size or info.get("protocol") not in ("https", "http"):
         raise RuntimeError("нужна обычная загрузка")
     headers = dict(info.get("http_headers") or {})
-    step = (size + PARALLEL_PARTS - 1) // PARALLEL_PARTS
-    raw = workdir / f"{info['id']}.raw.{info.get('ext', 'm4a')}"
-    jobs = {
-        _range_pool.submit(_fetch_range, direct, headers, start, min(size, start + step) - 1, size): start
-        for start in range(0, size, step)
-    }
+    step = size // PARALLEL_PARTS + 1
+    ranges = [(i * step, min(size - 1, (i + 1) * step - 1)) for i in range(PARALLEL_PARTS) if i * step < size]
     try:
-        with raw.open("wb") as out:
-            for job in as_completed(tuple(jobs)):
-                out.seek(jobs.pop(job))
-                out.write(job.result())
-        if raw.stat().st_size != size:
-            raise RuntimeError("файл скачался не полностью")
+        with ThreadPoolExecutor(len(ranges)) as ex:
+            parts = list(ex.map(lambda r: _fetch_range(direct, headers, *r), ranges))
     except Exception:
-        for job in jobs:
-            job.cancel()
-        forget(url)
+        _info_cache.pop(url, None)  # ссылка могла протухнуть — в следующий раз извлечём заново
         raise
+    raw = workdir / f"{info['id']}.raw.{info.get('ext', 'm4a')}"
+    raw.write_bytes(b"".join(parts))
+    if raw.stat().st_size < size * 0.99:
+        raise RuntimeError("файл скачался не полностью")
     if info.get("ext") == "m4a":  # DASH-контейнер -> обычный m4a, копирование без перекодирования
         out = workdir / f"{info['id']}.m4a"
         subprocess.run(
             ["ffmpeg", "-y", "-loglevel", "error", "-i", str(raw), "-c", "copy", "-movflags", "+faststart", str(out)],
             check=True,
-            timeout=60,
         )
         raw.unlink(missing_ok=True)
         return out, info
@@ -356,18 +250,13 @@ def ytdlp_run(
         "max_filesize": MAX_SIZE * 4,
         "http_chunk_size": 10 * 1024 * 1024,
         "concurrent_fragment_downloads": 8,
-        "skip_unavailable_fragments": False,
-        "fragment_retries": 2,
         "retries": 3,
         "extractor_retries": 2,
         "socket_timeout": 20,
     }
-    is_yt = "youtube.com" in url or "youtu.be" in url
-    if is_yt:
-        opts = youtube_opts(opts)
-        opts.update(extractor_retries=0, retries=1, concurrent_fragment_downloads=3)
+    opts = youtube_opts(opts)
     if kind == "audio":
-        opts["format"] = YT_AUDIO_FORMAT + "/best"
+        opts["format"] = "bestaudio[ext=m4a]/bestaudio/best"
     else:
         opts["format"] = "best[filesize<48M][ext=mp4]/best[ext=mp4]/bv*[height<=720]+ba/best"
         opts["merge_output_format"] = "mp4"
@@ -376,18 +265,11 @@ def ytdlp_run(
             opts["postprocessors"] = [{"key": "FFmpegThumbnailsConvertor", "format": "jpg", "when": "before_dl"}]
     opts.update(extra or {})
 
-    with player_request() if is_yt else nullcontext(), yt_dlp.YoutubeDL(opts) as ydl:
+    with yt_dlp.YoutubeDL(opts) as ydl:
         info = ydl.extract_info(url, download=True)
         if "entries" in info:
             info = info["entries"][0]
-    media = [
-        p
-        for p in workdir.iterdir()
-        if p.is_file()
-        and p.stat().st_size
-        and p.suffix.lower() not in {".jpg", ".jpeg", ".png", ".webp", ".part", ".ytdl", ".temp"}
-        and ".part-" not in p.name
-    ]
+    media = [p for p in workdir.iterdir() if p.suffix.lower() not in {".jpg", ".jpeg", ".png", ".webp"}]
     if not media:
         raise RuntimeError("Не удалось получить файл")
     return media[0], info

@@ -5,13 +5,12 @@ import re
 
 from ..download import (
     SearchResult,
-    youtube_block_left,
 )
 from ..textutil import norm
 from .catalogs import deezer
 from .exact import artist_names, core_title, is_clean_canon, main_artist, mark_exact
 from .models import Canon, Outcome
-from .ranking import PRIORITY, artist_ok, same_track
+from .ranking import PRIORITY, same_track
 from .sources import safe_call, search_audius, search_soundcloud, search_ytm, search_ytm_top
 
 VERSION_KINDS = [
@@ -85,11 +84,8 @@ async def versions(
     queries = VERSION_QUERIES + (EXTRA_QUERIES if full else [])
     base = f"{artist} {title}".strip()
     T = asyncio.create_task
-    catalog = T(safe_call(deezer, base, 6))
     jobs = [T(safe_call(search_ytm_top, base)), T(safe_call(search_ytm, base, "songs", "ytm"))]
-    for suffix in (
-        [] if youtube_block_left() else queries
-    ):  # версии чаще всего лежат как ролики, поэтому ищем среди «videos»
+    for suffix in queries:  # версии чаще всего лежат как ролики, поэтому ищем среди «videos»
         jobs.append(T(safe_call(search_ytm, f"{base} {suffix}".strip(), "videos", "ytmv")))
     jobs += [
         T(safe_call(search_audius, base)),
@@ -97,25 +93,25 @@ async def versions(
         T(safe_call(search_soundcloud, base, 12)),
     ]
     done, pending = await asyncio.wait(
-        [*jobs, catalog], timeout=FULL_DEADLINE if full else VERSIONS_DEADLINE
+        jobs, timeout=FULL_DEADLINE if full else VERSIONS_DEADLINE
     )  # что не успело, не ждём
     for t in pending:
         t.cancel()
     pool = [r for t in jobs if t in done for r in t.result()]  # порядок: сначала «Top result»
 
     want = norm(title)
-    requested = Canon(artist, title, duration)
+    artist_tokens = [norm(t) for t in re.split(r"[\s,&]+", artist) if len(norm(t)) >= 3]
 
     def relevant(r: SearchResult) -> bool:
         if not want or want not in norm(r.title):
             return False
-        if not artist_ok(r, requested):
+        if artist_tokens and not any(t in norm(f"{r.artist} {r.title}") for t in artist_tokens):
             return False  # песня с таким же названием, но другого исполнителя
         return not r.duration or 45 <= r.duration <= 900
 
     refs = [Canon(artist, title, duration)]
     try:  # точная длительность и написание — из каталога
-        dz = catalog.result() if catalog in done else []
+        dz = await safe_call(deezer, base, 6)
         refs = [
             c
             for c in dz

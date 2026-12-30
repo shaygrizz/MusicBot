@@ -1,21 +1,18 @@
 """Запасные источники по названию: SoundCloud, hitmotop, Audius, dydki, tikwm."""
 
 import re
-import shutil
 import time
-import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
 
 import yt_dlp
 
-from .. import net
 from ..textutil import BAD_VERSION_RE
-from .media import MAX_LEADING_SILENCE, leading_silence, probe_duration
+from .media import MAX_LEADING_SILENCE, leading_silence
 from .models import SearchResult
 from .urls import YT_ID_RE
-from .youtube import youtube_block_left, ytdlp_run
+from .youtube import ytdlp_run
 from .ytmusic import get_ytm
 
 
@@ -36,7 +33,7 @@ def _sc_candidates(query: str, meta: SearchResult | None) -> list[str]:
     scored = []
     for e in info.get("entries", []) or []:
         link, title = e.get("url"), e.get("title") or ""
-        if not link or (meta and meta.title and _n(meta.title) not in _n(title)):
+        if not link:
             continue
         if BAD_VERSION_RE.search(title) and not BAD_VERSION_RE.search(query):
             continue
@@ -54,22 +51,16 @@ def _sc_candidates(query: str, meta: SearchResult | None) -> list[str]:
 def _soundcloud(query: str, kind: str, workdir: Path, meta: SearchResult | None):
     last_err = "на SoundCloud нет подходящей версии"
     extra = {"socket_timeout": 10, "retries": 1, "extractor_retries": 1}
-    for idx, link in enumerate(_sc_candidates(query, meta)):
-        # Частичный файл от предыдущего кандидата не должен попасть в следующий результат.
-        wd = workdir / f"sc-{idx}"
-        wd.mkdir()
+    for link in _sc_candidates(query, meta):
         try:
-            path, info = ytdlp_run(link, kind, wd, meta, extra)
-            if meta and meta.duration:
-                real = probe_duration(path)
-                if real and abs(real - meta.duration) > 20:
-                    raise RuntimeError(f"SoundCloud: длина {real:.0f} с вместо {meta.duration} с")
+            path, info = ytdlp_run(link, kind, workdir, meta, extra)
             gap = leading_silence(path)
             if gap > MAX_LEADING_SILENCE:
-                raise RuntimeError(f"версия начинается с {gap:.0f} с тишины")
-            return path, {**info, "_silence_checked": True}
+                last_err = f"версия начинается с {gap:.0f} с тишины"
+                path.unlink(missing_ok=True)
+                continue
+            return path, info
         except Exception as e:
-            shutil.rmtree(wd, ignore_errors=True)
             last_err = str(e)[:150]
     raise RuntimeError(last_err)
 
@@ -151,6 +142,7 @@ def _dydki(meta: SearchResult, workdir: Path):
     if not best:
         raise RuntimeError("dydki: нет подходящей версии")
     path = workdir / "dydki.mp3"
+    last: Exception | None = None
     for attempt in range(3):
         try:
             with urllib.request.urlopen(urllib.request.Request(best, headers=DYDKI_UA), timeout=60) as r:
@@ -160,37 +152,23 @@ def _dydki(meta: SearchResult, workdir: Path):
             path.write_bytes(data)
             return path, {"id": "dydki", "extractor_key": "dydki"}
         except Exception as e:
-            if attempt == 2 or (isinstance(e, urllib.error.HTTPError) and 400 <= e.code < 500):
-                raise
+            last = e
             time.sleep(0.5 * 2**attempt)
+    raise last  # type: ignore[misc]
 
 
-def _youtube_song(url: str) -> SearchResult | None:
-    """В сообщении была только ссылка. При сбое получаем сведения о треке для резервного поиска."""
-    match = YT_ID_RE.search(url)
-    if not match:
-        return None
-    try:
-        if youtube_block_left():
-            # Public embed metadata only. Never call the player to identify a blocked link.
-            data = net.get_json(
-                "https://www.youtube.com/oembed?format=json&url=https%3A%2F%2Fwww.youtube.com%2Fwatch%3Fv%3D"
-                + match.group(1),
-                timeout=4,
-            )
-            details = {"title": data.get("title", ""), "author": data.get("author_name", "")}
-        else:
-            details = get_ytm().get_song(match.group(1)).get("videoDetails", {})
-        title = details.get("title", "").strip()
-        artist = details.get("author", "").removesuffix(" - Topic").strip()
-        title = re.sub(r"(?i)\s*[\[(]official (?:music )?(?:video|audio)[\])]\s*$", "", title)
-        parts = re.split(r"\s+[-–—]\s+", title, maxsplit=1)
-        if len(parts) == 2:
-            artist, title = parts
-        if title and artist:
-            return SearchResult(match.group(1), title, artist, int(details.get("lengthSeconds") or 0), url)
-    except Exception:
-        return None
+def _sc_query(url: str, meta: SearchResult | None) -> str | None:
+    """Строка для поиска в SoundCloud: из метаданных поиска или из YouTube Music по id."""
+    if meta and meta.title:
+        return f"{meta.artist} {meta.title}".strip()
+    m = YT_ID_RE.search(url)
+    if m:
+        try:
+            d = get_ytm().get_song(m.group(1)).get("videoDetails", {})
+            if d.get("title"):
+                return f"{d.get('author', '')} {d['title']}".strip()
+        except Exception:
+            pass
     return None
 
 
@@ -236,45 +214,13 @@ def _hitmo_by_title(meta: SearchResult, workdir: Path):
     raise RuntimeError("hitmo: нет подходящей версии")
 
 
-def _audius_by_title(meta: SearchResult, workdir: Path):
-    from ..providers import audius
-
-    artist, title = _n(meta.artist), _n(meta.title)
-    if artist and title:
-        for track in audius.search(f"{meta.artist} {meta.title}", 12):
-            if _n(track["artist"]) != artist or _n(track["title"]) != title:
-                continue
-            if BAD_VERSION_RE.search(track["title"]) and not BAD_VERSION_RE.search(meta.title):
-                continue
-            if meta.duration and abs(track["duration"] - meta.duration) > 8:
-                continue
-            if re.fullmatch(r"[A-Za-z0-9_-]+", track["id"]):
-                return audius_download("audius://" + track["id"], "audio", workdir)
-    raise RuntimeError("Audius: нет подходящей версии")
-
-
 def title_fallbacks(url: str, kind: str, meta: SearchResult | None):
-    """Запасные способы по названию (не по ссылке): hitmotop, SoundCloud, Audius, затем dydki.
+    """Запасные способы по названию (не по ссылке): hitmotop, SoundCloud, затем dydki.
     hitmotop первый: отдаёт полную песню нужной длины за 5–20 с, а SoundCloud часто даёт DRM-защищённую запись или отрывок."""
-    if kind != "audio":
-        return
-    if not meta or not meta.title:
-        song = _youtube_song(url)
-        if song:
-            for name, run, uses_yt in title_fallbacks("title://", kind, song):
-
-                def with_metadata(wd, run=run):
-                    path, info = run(wd)
-                    real = probe_duration(path)
-                    if song.duration and real and abs(song.duration - real) > 20:
-                        raise RuntimeError("длительность не совпадает с роликом")
-                    return path, {**info, "track": song.title, "artist": song.artist, "duration": real or song.duration}
-
-                yield name, with_metadata, uses_yt
-        return
-    query = f"{meta.artist} {meta.title}".strip()
-    yield "hitmo", (lambda wd: _hitmo_by_title(meta, wd)), False
-    yield "soundcloud", (lambda wd: _soundcloud(query, kind, wd, meta)), False
-    if meta.artist:
-        yield "audius", (lambda wd: _audius_by_title(meta, wd)), False
+    query = _sc_query(url, meta)
+    if kind == "audio" and meta and meta.title:
+        yield "hitmo", (lambda wd: _hitmo_by_title(meta, wd)), False
+    if kind == "audio" and query:
+        yield "soundcloud", (lambda wd: _soundcloud(query, kind, wd, meta)), False
+    if kind == "audio" and meta and meta.title and meta.artist:
         yield "dydki", (lambda wd: _dydki(meta, wd)), False  # последний шанс

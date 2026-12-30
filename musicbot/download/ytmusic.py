@@ -2,29 +2,28 @@
 
 import asyncio
 import re
-from functools import partial
 
 import yt_dlp
 
 from .models import SearchResult
 from .youtube import youtube_opts
 
-_clients = {}
+_ytm = None
 
 
-def get_ytm(language: str = "en"):
-    if language not in _clients:
+def get_ytm():
+    global _ytm
+    if _ytm is None:
         import requests
         from requests.adapters import HTTPAdapter
         from ytmusicapi import YTMusic
 
         # поиск открывает к YouTube Music больше 10 соединений сразу; со стандартным пулом лишние выбрасываются
         session = requests.Session()
-        session.request = partial(session.request, timeout=(4, 8))
         adapter = HTTPAdapter(pool_connections=4, pool_maxsize=32)
         session.mount("https://", adapter)
-        _clients[language] = YTMusic(requests_session=session, language=language)
-    return _clients[language]
+        _ytm = YTMusic(requests_session=session)
+    return _ytm
 
 
 def small_thumb(url: str) -> str:
@@ -58,17 +57,7 @@ def _search_ytm_sync(query: str, limit: int) -> list[SearchResult]:
 
 
 def search_ytdlp_sync(query: str, limit: int) -> list[SearchResult]:
-    opts = youtube_opts(
-        {
-            "quiet": True,
-            "no_warnings": True,
-            "extract_flat": True,
-            "skip_download": True,
-            "socket_timeout": 8,
-            "retries": 1,
-            "extractor_retries": 1,
-        }
-    )
+    opts = youtube_opts({"quiet": True, "no_warnings": True, "extract_flat": True, "skip_download": True})
     with yt_dlp.YoutubeDL(opts) as ydl:
         info = ydl.extract_info(f"ytsearch{limit}:{query}", download=False)
     results = []

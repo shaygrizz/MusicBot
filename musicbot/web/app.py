@@ -17,15 +17,13 @@ from pathlib import Path
 from urllib.parse import parse_qsl
 
 from aiogram import Bot
-from aiogram.exceptions import TelegramBadRequest
 from aiogram.types import FSInputFile
 from aiohttp import ClientSession, ClientTimeout, web
 
-from .. import __version__, audiocache, charts, db, download, favcache, net, paths, recordings, search, texts
+from .. import audiocache, charts, db, download, favcache, net, paths, search, texts
 from .. import favorites as favlib  # внутри make_app есть обработчик с именем favorites
 from ..download import Downloaded, SearchResult
-from ..download.youtube import YT_PROXY, note_refusal, youtube_status
-from ..providers import clips
+from ..download.youtube import YT_PROXY
 from ..search import fetch as fetch_mod
 from ..search import lrclib
 from ..textutil import core_title, latin, norm, same_artist
@@ -436,8 +434,6 @@ async def _get_file(uid: int, vid: str, r: SearchResult, background: bool = Fals
 
 def _track_source(artist: str, title: str, duration: int, url: str) -> str:
     """Ссылка, по которой /api/track качает песню: ролик YouTube или «ленивая» ссылка; остальное ищется по названию."""
-    if url in clips.PAGES:
-        return url
     return url if YT_WATCH_RE.match(url) or url.startswith("lazy://") else search.lazy_for(artist, title, duration)
 
 
@@ -556,10 +552,7 @@ def make_app(bot: Bot | None, bot_token: str, bot_username: str, allowed: set[in
             tz = max(-14 * 60, min(14 * 60, int(request.query["tzo"])))
         except (KeyError, ValueError):
             tz = None
-        report = await db.admin_overview(tz)
-        if "quality" in report:
-            report["quality"]["youtube"] = youtube_status()
-        return web.json_response(report)
+        return web.json_response(await db.admin_overview(tz))
 
     async def admin_user(request: web.Request):
         await admin_only(request)
@@ -884,7 +877,7 @@ def make_app(bot: Bot | None, bot_token: str, bot_username: str, allowed: set[in
         return web.json_response({"items": items})
 
     async def health(_: web.Request):
-        return web.json_response({"ok": True, "version": __version__})
+        return web.json_response({"ok": True})
 
     async def resolve(request: web.Request):
         """Версии трека: точное совпадение по названию и длительности — первым."""
@@ -923,8 +916,14 @@ def make_app(bot: Bot | None, bot_token: str, bot_username: str, allowed: set[in
             )
         if items:
             top = versions[items[0]["vid"]][2]
-            if not _is_youtube(top.url) and not top.url.startswith("lazy://"):
+            if _is_youtube(top.url):
+                # YouTube играет потоком и сам попадает в кэш по ходу: заранее нужна только ссылка на звук,
+                # а полная загрузка параллельно с потоком делила бы канал и качала песню дважды
+                favcache.spawn(download.warm(top.url))
+            else:
                 favcache.spawn(_prefetch_version(user["id"], items[0]["vid"], top))
+        for it in items[1:3]:  # остальным версиям заранее достаём ссылку на звук: переключение тоже будет быстрым
+            favcache.spawn(download.warm(versions[it["vid"]][2].url))
         return web.json_response({"items": items})
 
     async def stream(request: web.Request):
@@ -987,8 +986,6 @@ def make_app(bot: Bot | None, bot_token: str, bot_username: str, allowed: set[in
                 up.release()
                 download.forget(url)  # ссылка протухла — извлекаем заново
                 continue
-            if up.status == 429:
-                note_refusal("HTTP 429")
             if up.status not in (200, 206):
                 up.release()
                 raise RuntimeError(f"YouTube ответил {up.status}")
@@ -1037,25 +1034,6 @@ def make_app(bot: Bot | None, bot_token: str, bot_username: str, allowed: set[in
         if not entry or entry[0] != user["id"]:
             raise web.HTTPNotFound(text="version expired")
         r, mode = entry[2], body.get("mode")
-        if mode == "chat":
-            if bot is None:
-                raise web.HTTPServiceUnavailable(text="no bot")
-            cached = await db.get_cached(f"audio:{r.url}") or await recordings.lookup(r)
-            if cached and (not r.duration or not cached[3] or abs(cached[3] - r.duration) <= 15):
-                file_id, title, artist, duration = cached
-                try:
-                    await favlib.send_audio(bot, user["id"], file_id, title=title, performer=artist, duration=duration)
-                except TelegramBadRequest as exc:
-                    if not favlib.invalid_file(exc):
-                        raise
-                    await db.invalidate_file(file_id)
-                else:
-                    ready = _ready_file(user["id"], str(body["vid"]))
-                    if not ready or ready[0] not in played:
-                        if ready:
-                            played.add(ready[0])
-                        await db.log_play(user["id"], title, artist, duration, "cache", r.url, "audio", via="app")
-                    return web.json_response({"ok": True})
         try:
             tok, d = await _get_file(user["id"], str(body["vid"]), r)
         except Exception as e:
@@ -1065,17 +1043,13 @@ def make_app(bot: Bot | None, bot_token: str, bot_username: str, allowed: set[in
             played.add(tok)
             await db.log_play(user["id"], d.title, d.artist, d.duration, d.source, r.url, "audio", via="app")
         if mode == "chat":
+            if bot is None:
+                raise web.HTTPServiceUnavailable(text="no bot")
             thumb = FSInputFile(d.thumb) if d.thumb else None
-            sent = await favlib.send_audio(
-                bot,
-                user["id"],
-                FSInputFile(d.path),
-                title=d.title,
-                performer=d.artist,
-                duration=d.duration,
-                thumbnail=thumb,
+            sent = await bot.send_audio(
+                user["id"], FSInputFile(d.path), title=d.title, performer=d.artist, duration=d.duration, thumbnail=thumb
             )
-            await recordings.save(r.url, sent.audio.file_id, d, r)
+            await db.set_cached(f"audio:{r.url}", sent.audio.file_id, d.title, d.artist, d.duration)
             return web.json_response({"ok": True})
         return web.json_response(
             {
